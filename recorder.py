@@ -1,11 +1,12 @@
 """Capture timestamped HKJC Quinella boards and publish per-race records privately.
 
-Seven snapshots per race N (N >= 2):
+Eight snapshots per race N (N >= 2):
   before_rollover  first poll after race N-1 stops selling (the off)
   after_rollover   2 min after race N-1 WIN payout (fallback: 10 min after result)
   t5, t3, t2, t1   5, 3, 2 and 1 min before race N's published post time
+  t10              10 min before the post time (record-only, added 2026-11-28; no prediction uses it)
   after_start      first closed board after race N's off
-Race 1 only has t5, t3, t2, t1 and after_start.
+Race 1 only has t10, t5, t3, t2, t1 and after_start.
 """
 import base64
 import gzip
@@ -32,16 +33,25 @@ ENDPOINT = "https://info.cld.hkjc.com/graphql/base-get/"
 # Both query strings are used verbatim: the HKJC endpoint only accepts whitelisted query shapes.
 QUERY = "\n      query sp4e_racing_pmPool($date: String, $venueCode: String, $oddsTypes: [OddsType], $raceNo: Int) {\n          raceMeetings(date: $date, venueCode: $venueCode)\n          {\n            pmPools(oddsTypes: $oddsTypes, raceNo: $raceNo) {\n              id\n              status\n              sellStatus\n              oddsType\n              lastUpdateTime\n              oddsLastUpdateTime\n              guarantee\n              minTicketCost\n              name_en\n              name_ch\n              leg {\n                number\n                races\n              }\n              cWinSelections {\n                composite\n                name_ch\n                name_en\n                starters\n              }\n              oddsNodes {\n                combString\n                oddsValue\n                hotFavourite\n                oddsDropValue\n                bankerOdds {\n                  combString\n                  oddsValue\n                }\n              }\n            }\n          }\n      }\n\n"
 GATE = "\n        \n        \n        query raceMeetings($date: String, $venueCode: String) {\n            timeOffset {\n              rc\n            }\n            activeMeetings : raceMeetings\n            {\n              id\n              venueCode\n              date\n              status\n              races {\n                no\n                postTime\n                status\n                wageringFieldSize\n              }\n              poolInvs: pmPools(oddsTypes: [WIN,PLA,QIN,QPL,CWA,CWB,CWC,IWN,FCT,TCE,TRI,FF,QTT,DBL,TBL,DT,TT,SixUP]) {\n                status\n              }\n            }\n            raceMeetings(date: $date, venueCode: $venueCode)\n            {\n              id\n              status\n              venueCode\n              date\n              totalNumberOfRace\n              currentNumberOfRace\n              dateOfWeek\n              meetingType\n              totalInvestment\n              country {\n                code\n                namech\n                nameen\n                seq\n              }\n              races {\n                ...raceFragment\n                runners {\n                    id\n                    no\n                    standbyNo\n                    status\n                    name_ch\n                    name_en\n                    horse {\n                      id\n                      code\n                    }\n                    color\n                    barrierDrawNumber\n                    handicapWeight\n                    currentWeight\n                    currentRating\n                    internationalRating\n                    gearInfo\n                    racingColorFileName\n                    allowance\n                    trainerPreference\n                    last6run\n                    saddleClothNo\n                    trumpCard\n                    priority\n                    finalPosition\n                    deadHeat\n                    winOdds\n                    jockey {\n                      code\n                      name_en\n                      name_ch\n                    }\n                    trainer {\n                      code\n                      name_en\n                      name_ch\n                    }\n                }\n              }\n              obSt: pmPools(oddsTypes: [WIN, PLA]) {\n                leg {\n                  races\n                }\n                oddsType\n                comingleStatus\n              }\n              poolInvs: pmPools(oddsTypes: [WIN,PLA,QIN,QPL,CWA,CWB,CWC,IWN,FCT,TCE,TRI,FF,QTT,DBL,TBL,DT,TT,SixUP]) {\n                id\n                leg {\n                  number\n                  races\n                }\n                status\n                sellStatus\n                oddsType\n                investment\n                mergedPoolId\n                lastUpdateTime\n              }\n              ...racingBlockFragment\n              pmPools(oddsTypes: []) {\n                id\n              }\n              jkcInstNo : foPools(oddsTypes: [JKC], filters: [\"top\"]) {\n                instNo\n              }\n              tncInstNo : foPools(oddsTypes: [TNC], filters: [\"top\"]) {\n                instNo\n              }\n            }\n        }\n    \nfragment raceFragment on Race {\n    id\n    no\n    status\n    raceName_en\n    raceName_ch\n    postTime\n    country_en\n    country_ch\n    distance\n    wageringFieldSize\n    go_en\n    go_ch\n    ratingType\n    raceTrack {\n      description_en\n      description_ch\n    }\n    raceCourse {\n      description_en\n      description_ch\n      displayCode\n    }\n    claCode\n    raceClass_en\n    raceClass_ch\n    judgeSigns {\n      value_en\n    }\n  }\nfragment racingBlockFragment on RaceMeeting {\n    jpEsts: pmPools(oddsTypes: [WIN,PLA,TCE,TRI,FF,QTT,DT,TT,SixUP], filters: [\"jackpot\", \"estimatedDividend\"]) {\n      leg {\n        number\n        races\n      }\n      oddsType\n      jackpot\n      estimatedDividend\n      mergedPoolId\n    }\n    poolInvs: pmPools(oddsTypes: [WIN,PLA,QIN,QPL,CWA,CWB,CWC,IWN,FCT,TCE,TRI,FF,QTT,DBL,TBL,DT,TT,SixUP]) {\n      id\n      leg {\n        races\n      }\n    }\n    penetrometerReadings(filters:[\"first\"]) {\n      reading\n      readingTime\n    }\n    hammerReadings(filters:[\"first\"]) {\n      reading\n      readingTime\n    }\n    changeHistories(filters:[\"top3\"]) {\n      type\n      time\n      raceNo\n      runnerNo\n      horseName_ch\n      horseName_en\n      jockeyName_ch\n      jockeyName_en\n      scratchHorseName_ch\n      scratchHorseName_en\n      handicapWeight\n      scrResvIndicator\n    }\n  }\n\n"
-PRE_POST_MINUTES = {"t5": 5, "t3": 3, "t2": 2, "t1": 1}
-OPEN_POINTS = ("before_rollover", "after_rollover", *PRE_POST_MINUTES)
+BASE_PRE_POST_MINUTES = {"t5": 5, "t3": 3, "t2": 2, "t1": 1}
+# t10 (10 min before the post time) was added 2026-11-28 as a record-only point: no predictions use it, no history exists.
+EXTRA_PRE_POST_MINUTES = {"t10": 10}
+PRE_POST_MINUTES = {**BASE_PRE_POST_MINUTES, **EXTRA_PRE_POST_MINUTES}
+BASE_OPEN_POINTS = ("before_rollover", "after_rollover", *BASE_PRE_POST_MINUTES)
+OPEN_POINTS = (*BASE_OPEN_POINTS, *EXTRA_PRE_POST_MINUTES)
 POINTS = (*OPEN_POINTS, "after_start")
 # t2 -> after_start is kept explicitly: t1 sits between t2 and after_start, and the predictions/outcomes score against t2 -> after_start.
-CHANGE_INTERVALS = (*zip(POINTS, POINTS[1:]), ("t3", "after_start"), ("t2", "after_start"))
+# t10 is not part of the adjacent chain, so every pre-existing interval (after_rollover -> t5, t1 -> after_start ...) is unchanged.
+_BASE_ORDER = (*BASE_OPEN_POINTS, "after_start")
+CHANGE_INTERVALS = (*zip(_BASE_ORDER, _BASE_ORDER[1:]), ("t3", "after_start"), ("t2", "after_start"),
+                    ("t10", "t5"), ("t10", "after_start"))
 # Double (DBL, 孖寶) pairs race N (leg 1) with race N+1 (leg 2) and closes at race N's off, so every
 # point is anchored to race N. No rollover points: they only make sense for a pool that opens after a race.
 DBL_POINTS = (*PRE_POST_MINUTES, "after_start")
-DBL_CHANGES = (*zip(DBL_POINTS, DBL_POINTS[1:]), ("t3", "after_start"), ("t2", "after_start"))
-DBL_LEAD = timedelta(minutes=6)             # only query the Double pool this long before a leg-1 post time
+_DBL_BASE_ORDER = (*BASE_PRE_POST_MINUTES, "after_start")
+DBL_CHANGES = (*zip(_DBL_BASE_ORDER, _DBL_BASE_ORDER[1:]), ("t3", "after_start"), ("t2", "after_start"),
+               ("t10", "t5"), ("t10", "after_start"))
+DBL_LEAD = timedelta(minutes=11)            # only query the Double pool this long before a leg-1 post time
 # Points measured back from the *observed* close, so they stay right however late HKJC runs the race:
 # open boards are sampled continuously and the nearest ones to close-5/-3/-2 min are picked once the pool closes.
 CLOSE_POINTS = {"c5": 5, "c3": 3, "c2": 2}
@@ -456,10 +466,40 @@ def pools_by_race(meeting_id, pmpools):
     return result
 
 
+POOL_TYPES = ("WIN", "PLA", "QIN", "QPL", "DBL")
+QIN_POOL_TYPES = ("WIN", "PLA", "QIN", "QPL")     # single-race pools attached to every race board point
+
+
+def pool_investments(meeting):
+    """{race: {oddsType: {"investment": int, "updated_at": str}}} from the meeting's pool list (HKJC pool totals in HK$).
+
+    A Double is stored under its leg-1 race, the race its record is anchored to. Pools without a usable total are left out."""
+    out = {}
+    for pool in (meeting or {}).get("poolInvs") or []:
+        kind = pool.get("oddsType")
+        races = (pool.get("leg") or {}).get("races") or []
+        if kind not in POOL_TYPES or not races:
+            continue
+        try:
+            money = int(str(pool.get("investment")).strip())
+        except (ValueError, TypeError):
+            continue
+        if money < 0:
+            continue
+        out.setdefault(int(races[0]), {}).setdefault(kind, {"investment": money, "updated_at": pool.get("lastUpdateTime") or None})
+    return out
+
+
 class Recorder:
     def __init__(self, state=None):
         self.state = state or {}
         self.dbl_archived = set()           # leg-1 races whose Double record is already stored
+        self.pool_inv = {}                  # latest pool totals from the meeting list, {race: {type: {...}}}
+
+    def pool_tag(self, n, kinds):
+        """{"pools": {...}} for race n (only the requested pool types that HKJC reported), or {} when none."""
+        got = {k: v for k, v in (self.pool_inv.get(n) or {}).items() if k in kinds}
+        return {"pools": got} if got else {}
 
     # ---- persistence for hand-over between runs ----
     def dump(self):
@@ -491,6 +531,7 @@ class Recorder:
     def observe(self, meeting, pmpools, captured):
         """Update race state from one poll. Returns human-readable transition messages."""
         events = []
+        self.pool_inv = pool_investments(meeting)
         pools = pools_by_race(meeting["id"], pmpools)
         races = sorted(meeting["races"], key=lambda race: int(race["no"]))
         for race in races:
@@ -598,6 +639,7 @@ class Recorder:
                     continue
                 if current and pool_open(qin):
                     s["points"][name] = {**current, "target_at": target.isoformat(), "basis": "open_board",
+                                         **self.pool_tag(n, QIN_POOL_TYPES),
                                          **({"anchor": anchors[name]} if name in anchors else {})}
                     events.append(f"R{n} {name} captured (target {target:%H:%M:%S}, source odds {current['source_odds_at']})")
             start = s.get("start")
@@ -605,11 +647,13 @@ class Recorder:
                 closed = s.get("closed_board")
                 if closed and s.get("close") and s["close"] <= stamp(closed["observed_at"]) <= start + WINDOW:
                     s["points"]["after_start"] = {**closed, "target_at": start.isoformat(),
-                                                  "basis": "closed_board_after_stop_sell", "anchor": s["start_anchor"]}
+                                                  "basis": "closed_board_after_stop_sell", "anchor": s["start_anchor"],
+                                                  **self.pool_tag(n, QIN_POOL_TYPES)}
                     events.append(f"R{n} after_start captured (source odds {closed['source_odds_at']})")
                 elif start <= captured <= start + WINDOW and current and not pool_open(qin):
                     s["points"]["after_start"] = {**current, "target_at": start.isoformat(),
-                                                  "basis": "closed_board_after_off", "anchor": s["start_anchor"]}
+                                                  "basis": "closed_board_after_off", "anchor": s["start_anchor"],
+                                                  **self.pool_tag(n, QIN_POOL_TYPES)}
                     events.append(f"R{n} after_start captured (source odds {current['source_odds_at']})")
                 elif captured > start + WINDOW:
                     cutoff = s.get("close") or start
@@ -747,6 +791,7 @@ class Recorder:
     def observe_dbl(self, meeting, pmpools, captured):
         """Capture Double boards for leg-1 race N at T-5/T-3/T-2 and at its off. Returns log messages."""
         events = []
+        self.pool_inv = pool_investments(meeting)
         pools = dbl_pools_by_race(meeting["id"], pmpools)
         races = {int(r["no"]): r for r in meeting["races"]}
         for n, race in sorted(races.items()):
@@ -793,18 +838,21 @@ class Recorder:
                 if name in d["points"] or not target <= captured <= target + WINDOW:
                     continue
                 if current and is_open:
-                    d["points"][name] = {**current, "target_at": target.isoformat(), "basis": "open_board"}
+                    d["points"][name] = {**current, "target_at": target.isoformat(), "basis": "open_board",
+                                         **self.pool_tag(n, ("DBL",))}
                     events.append(f"R{n} DBL {name} captured (source odds {current['source_odds_at']})")
             start = s.get("start")
             if start and "after_start" not in d["points"]:
                 closed = d.get("closed_board")
                 if closed and stamp(closed["observed_at"]) <= start + WINDOW:
                     d["points"]["after_start"] = {**closed, "target_at": start.isoformat(),
-                                                  "basis": "closed_board_after_stop_sell", "anchor": s.get("start_anchor")}
+                                                  "basis": "closed_board_after_stop_sell", "anchor": s.get("start_anchor"),
+                                                  **self.pool_tag(n, ("DBL",))}
                     events.append(f"R{n} DBL after_start captured")
                 elif start <= captured <= start + WINDOW and current and not is_open:
                     d["points"]["after_start"] = {**current, "target_at": start.isoformat(),
-                                                  "basis": "closed_board_after_off", "anchor": s.get("start_anchor")}
+                                                  "basis": "closed_board_after_off", "anchor": s.get("start_anchor"),
+                                                  **self.pool_tag(n, ("DBL",))}
                     events.append(f"R{n} DBL after_start captured")
                 elif captured > start + WINDOW:
                     cutoff = s.get("close") or start
@@ -1597,7 +1645,7 @@ def rehearsal():
         raise SystemExit("Rehearsal record could not be saved.")
     stored = archive.read(path)
     problems = []
-    for name in PRE_POST_MINUTES:
+    for name in BASE_PRE_POST_MINUTES:
         point = stored["points"].get(name)
         if not point:
             problems.append(f"{name} missing ({stored['missing'].get(name)})")
