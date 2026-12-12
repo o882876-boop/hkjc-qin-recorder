@@ -4,6 +4,8 @@ Pure functions, no I/O. `build_summary(day, venue, state)` takes the recorder st
 `windrop_*` predictions, `names`, `post`, `win_points`) and returns the markdown text, or "" when nothing has been predicted yet.
 The quick view uses pre-race boards only. Detailed tables retain the original model outputs.
 """
+import math
+
 STATE_TEXT = {"fly": "✅有飛", "tie": "➖打和", "no_fly": "佔比偏弱"}
 QIN_KEYS = ("windrop_t1", "windrop_t2", "windrop_t3", "windrop_t5")
 DBL_KEYS = ("windrop_dbl_t2", "windrop_dbl_t5", "windrop_dbl_first")
@@ -150,10 +152,24 @@ def settings(data):
             if not isinstance(seq, list) or not seq or any(x not in valid for x in seq):
                 return cfg
     cfg.update({k: data[k] for k in ("unit", "partners", "rise_limit", "alerts")})
+    plans = data.get("tracking")
+    if isinstance(plans, list) and plans:
+        seen = set()
+        for plan in plans:
+            if not isinstance(plan, dict) or sum(a["tag"] == plan.get("tag") for a in alerts) != 1:
+                return cfg
+            pool, count, slot = plan.get("pool"), plan.get("legs"), plan.get("slot")
+            if pool not in ("DBL", "TCE", "QTT") or pool in seen or type(count) is not int:
+                return cfg
+            seen.add(pool)
+            k = {"DBL": 2, "TCE": 3, "QTT": 4}[pool]
+            if not k-1 <= count <= 14 or (pool != "DBL" and not (type(slot) is int and 1 <= slot <= k)):
+                return cfg
+        cfg["tracking"] = plans
     return cfg
 
 
-def tickets(win, q, d, strong, cfg):
+def tickets(win, q, d, strong, cfg, bankers=None):
     """Private rules in priority order. Deduplicate unordered pairs within a race."""
     if not cfg or not cfg.get("alerts") or not (_ok(q) and _ok(d)):
         return None
@@ -177,6 +193,8 @@ def tickets(win, q, d, strong, cfg):
         h = next((h for h in order if all(h in filters[k] for k in rule["conditions"])), None)
         if h is None:
             continue
+        if bankers is not None:
+            bankers[rule["tag"]] = h
         others = [i for i in order if i != h][:cfg["partners"]]
         for pool in rule["pools"]:
             for leg in (others if pool == "Q" else [None]):
@@ -185,7 +203,66 @@ def tickets(win, q, d, strong, cfg):
     return result
 
 
-def trial_lines(s, win, q, d, strong, cfg, counts, closed):
+def double_legs(s, nxt, win, banker, count):
+    """Rank the outgoing Double row using only the first race's open T-2 snapshot."""
+    d = s.get("dbl") or {}
+    board = (d.get("points") or {}).get("t2") or {}
+    if (not nxt or nxt.get("void") or nxt.get("close") or nxt.get("start")
+            or d.get("closed_board") or d.get("done") or d.get("published")
+            or any(x.get("point") == "t2" for x in d.get("superseded", []))
+            or board.get("sell_status") != "START_SELL"
+            or board.get("field_check") != "matches_declared_runners"):
+        return []
+    left = {str(i) for i in board.get("leg1_runners", [])}
+    right = {str(i) for i in board.get("leg2_runners", [])}
+    odds = board.get("odds") or {}
+    if (left != set(win) or len(right) < count or not all(h.isdigit() for h in right)
+            or set(odds) != {f"{a}-{b}" for a in left for b in right}
+            or any(type(v) not in (int, float) or not 0 < v < math.inf for v in odds.values())):
+        return []
+    for other in (d.get("last_open"), d["points"].get("t1")):
+        if other and (other.get("field_check") != "matches_declared_runners"
+                      or set(other.get("odds") or {}) != set(odds)):
+            return []
+    return sorted(right, key=lambda h: (odds[f"{banker}-{h}"], int(h)))[:count]
+
+
+def tracking_lines(n, s, nxt, win, bankers, cfg):
+    rows = []
+    order = sorted(win, key=lambda h: (win[h], int(h)))
+    for plan in cfg.get("tracking", []):
+        tag, pool, count = plan["tag"], plan["pool"], plan["legs"]
+        h = bankers.get(tag)
+        if not h:
+            continue
+        label = _cell(_label(s, h))
+        if pool == "DBL":
+            if not nxt or (s.get("dbl") or {}).get("none") == "last_race_has_no_double":
+                rows.append("- 孖寶　無下一場，跳過。")
+                continue
+            picks = double_legs(s, nxt, win, h, count)
+            if not picks:
+                rows.append("- 孖寶　未有可用嘅 T-2 盤或名單有變，跳過。")
+                continue
+            names = "、".join(_cell(_label(nxt, i)) for i in picks)
+            desc = f"**孖寶 ({tag})**　R{n} {label} → R{n+1} {names}"
+            bets = count
+        else:
+            k, title = (3, "三重彩") if pool == "TCE" else (4, "四重彩")
+            slot = plan["slot"]
+            legs = [i for i in order if i != h][:count]
+            if len(legs) != count:
+                rows.append(f"- {title}　腳數不足，跳過。")
+                continue
+            desc = f"**{title} ({tag})**　固定第 {slot} 名 **{label}**　其餘位互換 {'、'.join(legs)}"
+            bets = math.perm(count, k-1)
+        rows.append(f"- {desc}　{bets} 注 / ${bets * cfg['unit']}")
+    if not rows:
+        return []
+    return ["", "**T-2 前瞻跟蹤｜各項獨立試算，未計入上面總額**", ""] + rows
+
+
+def trial_lines(s, win, q, d, strong, cfg, counts, closed, n=None, nxt=None):
     if not cfg or not cfg.get("alerts"):
         return []
     if closed:
@@ -193,7 +270,8 @@ def trial_lines(s, win, q, d, strong, cfg, counts, closed):
     if not counts or any(x.get("point") in ("t2", "t5") for k in ("superseded", "win_superseded")
                          for x in s.get(k, [])):
         return ["", "賠率資料不齊或開跑時間有變，跳過。"]
-    recs = tickets(win, q, d, strong, cfg)
+    bankers = {}
+    recs = tickets(win, q, d, strong, cfg, bankers)
     if recs is None:
         return ["", "預測或佔比資料未齊，暫不出注。"]
     if not recs:
@@ -210,8 +288,7 @@ def trial_lines(s, win, q, d, strong, cfg, counts, closed):
     unit = cfg["unit"]
     out += ["", f"重複組合只計一次。按每注 ${unit} 試算，{len(recs)} 注共 ${unit*len(recs)}。"
             "單T、四連環暫不選。只供參考，落注前核對退馬及停售狀態。"]
-    return out
-
+    return out + tracking_lines(n, s, nxt, win, bankers, cfg)
 
 
 def support(win, pairs, cfg):
@@ -230,7 +307,7 @@ def support(win, pairs, cfg):
     return counts
 
 
-def focus(n, s, cfg):
+def focus(n, s, cfg, nxt=None):
     if s.get("void"):
         return [f"### R{n}　取消"]
     wp, qp = s.get("win_points") or {}, s.get("points") or {}
@@ -270,7 +347,7 @@ def focus(n, s, cfg):
     if not cfg:
         out += ["", "未載入篩選設定，暫只列原有預測。"]
     if point == "t2":
-        out += trial_lines(s, win, q, d, strong, cfg, counts, closed)
+        out += trial_lines(s, win, q, d, strong, cfg, counts, closed, n, nxt)
     if point == "t10":
         out += ["", "早段試驗，只供觀察。"]
     if point == "t2" and counts and _ok(d):
@@ -309,7 +386,7 @@ def build_summary(day, venue, state, config=None):
     for n in sorted(state, reverse=True):
         s = state[n]
         detail = _race_section(n, s)
-        card = focus(n, s, cfg)
+        card = focus(n, s, cfg, state.get(n + 1))
         if card:
             cards.append((n, card))
         if detail:
