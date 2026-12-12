@@ -1286,13 +1286,14 @@ SUMMARY_MIN_GAP = timedelta(seconds=45)
 def publish_summary(recorder, archive, day, venue, force=False):
     """Keep `predictions/<date>_<venue>/summary.md` current: rewritten when its content changed, at most every 45 seconds. Never raises."""
     try:
-        text = windrop_summary.build_summary(day, venue, recorder.state)
+        text = windrop_summary.build_summary(day, venue, recorder.state, getattr(archive, "summary_config", None))
         if not text or text == getattr(recorder, "summary_text", None):
             return
         last = getattr(recorder, "summary_at", None)
         if not force and last and now() - last < SUMMARY_MIN_GAP:
             return
-        stamped = text + f"\n_更新：{now().astimezone(HK):%Y-%m-%d %H:%M:%S} HKT_\n"
+        stamp_line = f"_更新 {now().astimezone(HK):%Y-%m-%d %H:%M:%S} HKT_"
+        stamped = text.replace("\n", f"\n\n{stamp_line}\n", 1)
         if archive.put_text(f"{prediction_folder(day, venue)}/summary.md", stamped, f"windrop summary {day} {venue}"):
             recorder.summary_text, recorder.summary_at = text, now()
             log("windrop summary updated")
@@ -1521,6 +1522,12 @@ def main():
         print("All races already archived.")
         return
     recorder = Recorder.load(handoff["state"]) if handoff else Recorder()
+    try:
+        archive.summary_config = windrop_summary.settings(archive.read("config/summary.json"))
+    except (OSError, ValueError, TypeError, KeyError):
+        archive.summary_config = None
+    if not archive.summary_config:
+        log("No summary filters available; keeping the standard forecasts.")
     try:
         recorder.dbl_archived = archived_dbl(archive, day, venue)
     except (OSError, ValueError, KeyError, TypeError) as error:

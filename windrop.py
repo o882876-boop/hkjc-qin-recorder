@@ -175,14 +175,14 @@ def price_block(w_now, score, params):
 # Quinella 飛 (the user's rule): at a given moment a horse's share of the Quinella pool is above its WIN-implied share.
 #   fly    qin_pct > win_pct
 #   tie    win_pct - 1 percentage point <= qin_pct <= win_pct  (打和: nearly equal, never excluded)
-#   no_fly qin_pct < win_pct - 1 percentage point             (the exclusion list `qin_no_fly`)
+#   no_fly qin_pct < win_pct - 1 percentage point             (low share list `qin_no_fly`)
 # `qin_fly_points` gives the state at t5, t3, t2 so far. 16 races (204 runners, 46 / 42 / 42 shortened 10%+ at t5 / t3 / t2): the 32-40 no-fly
 # horses shortened 10%+ only 9-10% of the time (all runners 21%) and held 3-4 of the fallers; the tie horses shortened 5-7% of the time
 # (so tie is "not no-fly", not "fly"); fly horses about 1 in 3. A filter, not a pick: combine it with the scores above.
 QIN_TIE_PP = 1.0
 QIN_FLY_VALIDATION = {"t5": {"all": {"n": 204, "fallers": 46, "fly": {"n": 106, "fell_10pct": 0.36, "fallers": 38}, "tie": {"n": 58, "fell_10pct": 0.07, "fallers": 4}, "nofly": {"n": 40, "fell_10pct": 0.1, "fallers": 4}}, "le10": {"n": 68, "fallers": 26, "fly": {"n": 36, "fell_10pct": 0.56, "fallers": 20}, "tie": {"n": 6, "fell_10pct": 0.33, "fallers": 2}, "nofly": {"n": 26, "fell_10pct": 0.15, "fallers": 4}}}, "t3": {"all": {"n": 204, "fallers": 42, "fly": {"n": 103, "fell_10pct": 0.33, "fallers": 34}, "tie": {"n": 68, "fell_10pct": 0.07, "fallers": 5}, "nofly": {"n": 33, "fell_10pct": 0.09, "fallers": 3}}, "le10": {"n": 67, "fallers": 23, "fly": {"n": 35, "fell_10pct": 0.51, "fallers": 18}, "tie": {"n": 10, "fell_10pct": 0.2, "fallers": 2}, "nofly": {"n": 22, "fell_10pct": 0.14, "fallers": 3}}}, "t2": {"all": {"n": 204, "fallers": 42, "fly": {"n": 108, "fell_10pct": 0.33, "fallers": 36}, "tie": {"n": 64, "fell_10pct": 0.05, "fallers": 3}, "nofly": {"n": 32, "fell_10pct": 0.09, "fallers": 3}}, "le10": {"n": 67, "fallers": 23, "fly": {"n": 36, "fell_10pct": 0.5, "fallers": 18}, "tie": {"n": 9, "fell_10pct": 0.22, "fallers": 2}, "nofly": {"n": 22, "fell_10pct": 0.14, "fallers": 3}}}}
 QIN_FLY_RULE = ("qin_fly_state: fly = qin_pct > win_pct; tie = within 1 percentage point below (打和, not excluded); "
-                "no_fly = more than 1 percentage point below; qin_no_fly is the exclusion list")
+                "no_fly = more than 1 percentage point below; qin_no_fly describes relative support only")
 
 
 def qin_fly_state(gap):
