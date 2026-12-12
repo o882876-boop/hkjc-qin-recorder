@@ -133,7 +133,85 @@ def settings(data):
         return None
     if data["lower"] >= data["upper"] or data["min_pct"] > 100:
         return None
-    return {k: data[k] for k in keys}
+    cfg = {k: data[k] for k in keys}
+    alerts = data.get("alerts")
+    if not isinstance(alerts, list) or not alerts:
+        return cfg
+    if not all(type(data.get(k)) is int for k in ("unit", "partners", "rise_limit")):
+        return cfg
+    if not (1 <= data["partners"] <= 10 and 0 < data["unit"] <= 1000):
+        return cfg
+    allowed = ("signal", "hot", "mid", "strong", "double", "steady", "qin")
+    for rule in alerts:
+        if not isinstance(rule, dict) or rule.get("tag") not in tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            return cfg
+        for key, valid in (("conditions", allowed), ("pools", ("Q", "W", "P"))):
+            seq = rule.get(key)
+            if not isinstance(seq, list) or not seq or any(x not in valid for x in seq):
+                return cfg
+    cfg.update({k: data[k] for k in ("unit", "partners", "rise_limit", "alerts")})
+    return cfg
+
+
+def tickets(win, q, d, strong, cfg):
+    """Private rules in priority order. Deduplicate unordered pairs within a race."""
+    if not cfg or not cfg.get("alerts") or not (_ok(q) and _ok(d)):
+        return None
+    order = sorted(win, key=lambda h: (win[h], int(h)))
+    if len(order) <= cfg["partners"]:
+        return None
+    rows = {r["horse"]: r for r in q["horses"]}
+    if set(rows) != set(win) or {r["horse"] for r in d["horses"]} != set(win):
+        return None
+    if any(not isinstance(r.get("qin_rise_from_t5_pct"), (float, int)) for r in rows.values()):
+        return None
+    qf, df = set(_flagged(q)), set(_flagged(d))
+    filters = {
+        "signal": qf | df | strong, "double": df, "qin": qf, "strong": strong,
+        "hot": {h for h in order if win[h] < cfg["lower"]},
+        "mid": {h for h in order if cfg["lower"] <= win[h] < cfg["upper"]},
+        "steady": {h for h in order if rows[h]["qin_rise_from_t5_pct"] <= cfg["rise_limit"]},
+    }
+    result = {}
+    for rule in cfg["alerts"]:
+        h = next((h for h in order if all(h in filters[k] for k in rule["conditions"])), None)
+        if h is None:
+            continue
+        others = [i for i in order if i != h][:cfg["partners"]]
+        for pool in rule["pools"]:
+            for leg in (others if pool == "Q" else [None]):
+                key = (pool, *sorted([h, leg], key=int)) if leg else (pool, h)
+                result.setdefault(key, []).append(rule["tag"])
+    return result
+
+
+def trial_lines(s, win, q, d, strong, cfg, counts, closed):
+    if not cfg or not cfg.get("alerts"):
+        return []
+    if closed:
+        return ["", "已停賣，試行提示已關閉。"]
+    if not counts or any(x.get("point") in ("t2", "t5") for k in ("superseded", "win_superseded")
+                         for x in s.get(k, [])):
+        return ["", "賠率資料不齊或開跑時間有變，跳過。"]
+    recs = tickets(win, q, d, strong, cfg)
+    if recs is None:
+        return ["", "預測或佔比資料未齊，暫不出注。"]
+    if not recs:
+        return ["", "**本場無符合條件組合，跳過。**"]
+    out = ["", "**T-2 試行投注提示（歷史樣本有限）**", ""]
+    for pool, name in (("Q", "連贏"), ("P", "位置"), ("W", "獨贏")):
+        choices = []
+        for key, tags in recs.items():
+            if key[0] == pool:
+                desc = "–".join(key[1:]) if pool == "Q" else _cell(_label(s, key[1]))
+                choices.append(desc + " (" + "/".join(tags) + ")")
+        if choices:
+            out.append(f"- **{name}**　" + "、".join(choices) + f"　共 {len(choices)} 注")
+    unit = cfg["unit"]
+    out += ["", f"重複組合只計一次。按每注 ${unit} 試算，{len(recs)} 注共 ${unit*len(recs)}。"
+            "單T、四連環暫不選。只供參考，落注前核對退馬及停售狀態。"]
+    return out
+
 
 
 def support(win, pairs, cfg):
@@ -191,6 +269,8 @@ def focus(n, s, cfg):
         return out + ["", "**出賽名單有變，暫停本場篩選。請核對最新排位及賠率。**"]
     if not cfg:
         out += ["", "未載入篩選設定，暫只列原有預測。"]
+    if point == "t2":
+        out += trial_lines(s, win, q, d, strong, cfg, counts, closed)
     if point == "t10":
         out += ["", "早段試驗，只供觀察。"]
     if point == "t2" and counts and _ok(d):

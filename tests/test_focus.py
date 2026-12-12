@@ -40,3 +40,25 @@ class QuickView(unittest.TestCase):
         self.assertIsNone(view.settings(dict(self.cfg, min_pairs=0)))
         self.assertIsNone(view.settings(None))
         self.assertNotIn("雙訊號", "\n".join(view.focus(2, self.s, None)))
+
+    def test_optional_routes(self):
+        opts = dict(self.cfg, unit=5, partners=1, rise_limit=1,
+                    alerts=[dict(tag=t, conditions=[c], pools=["Q"]) for t,c in (("X","qin"),("Y","double"))])
+        cfg = view.settings(opts)
+        rows = [{"horse": h, "qin_rise_from_t5_pct": 0} for h in self.win]
+        self.s["windrop_t2"] = {"horses": rows, "flagged": ["3"]}
+        self.s["windrop_dbl_t2"]["horses"] = rows
+        self.assertEqual(view.tickets(self.win,self.s["windrop_t2"],self.s["windrop_dbl_t2"],set(),cfg),
+                         {("Q","1","3"):["X","Y"]})
+        def preview():
+            return "\n".join(view.focus(2,self.s,cfg))
+        self.assertIn("1 注共 $5",preview())
+        self.s["close"] = True
+        self.assertNotIn("試行投注提示",preview())
+        del self.s["close"]
+        self.s["superseded"] = [{"point":"t2"}]
+        self.assertNotIn("試行投注提示",preview())
+        del self.s["superseded"]
+        del rows[0]["qin_rise_from_t5_pct"]
+        self.assertNotIn("試行投注提示",preview())
+        self.assertNotIn("alerts", view.settings(dict(opts, partners=-1)))

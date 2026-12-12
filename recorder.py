@@ -1290,7 +1290,9 @@ def publish_summary(recorder, archive, day, venue, force=False):
         if not text or text == getattr(recorder, "summary_text", None):
             return
         last = getattr(recorder, "summary_at", None)
-        if not force and last and now() - last < SUMMARY_MIN_GAP:
+        previous = getattr(recorder, "summary_text", "") or ""
+        urgent = ("試行投注提示" in text) != ("試行投注提示" in previous)
+        if not force and not urgent and last and now() - last < SUMMARY_MIN_GAP:
             return
         stamp_line = f"_更新 {now().astimezone(HK):%Y-%m-%d %H:%M:%S} HKT_"
         stamped = text.replace("\n", f"\n\n{stamp_line}\n", 1)
