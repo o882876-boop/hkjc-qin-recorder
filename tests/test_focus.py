@@ -62,3 +62,34 @@ class QuickView(unittest.TestCase):
         del rows[0]["qin_rise_from_t5_pct"]
         self.assertNotIn("試行投注提示",preview())
         self.assertNotIn("alerts", view.settings(dict(opts, partners=-1)))
+
+    def test_tracking_uses_configured_positions_and_outgoing_board(self):
+        plans = [dict(pool="TCE", tag="X", slot=3, legs=3),
+                 dict(pool="QTT", tag="X", slot=1, legs=3),
+                 dict(pool="DBL", tag="X", legs=1)]
+        opts = dict(self.cfg, unit=5, partners=1, rise_limit=1, tracking=plans,
+                    alerts=[dict(tag="X", conditions=["qin"], pools=["P"])])
+        cfg = view.settings(view.settings(opts))
+        rows = [{"horse": h, "qin_rise_from_t5_pct": 0} for h in self.win]
+        self.s["windrop_t2"] = {"horses": rows, "flagged": ["3"]}
+        self.s["windrop_dbl_t2"]["horses"] = rows
+        odds = {f"{h}-{i}": 50 for h in self.win for i in (1, 2)}
+        odds.update({"3-2": 25, "1-1": 2})
+        board = dict(odds=odds, sell_status="START_SELL", field_check="matches_declared_runners",
+                     leg1_runners=list(range(1, 5)), leg2_runners=[1, 2])
+        self.s["dbl"] = {"points": {"t2": board}}
+        def render():
+            return "\n".join(view.focus(2, self.s, cfg, {"names": {"2": "馬乙"}}))
+        self.assertIn("固定第 3 名 **3**", render())
+        self.assertIn("固定第 1 名 **3**", render())
+        self.assertEqual(render().count("6 注 / $30"), 2)
+        self.assertIn("R2 3 → R3 2 馬乙", render())
+        self.assertIn("1 注共 $5", render())
+        self.assertIn("無下一場", "\n".join(view.focus(2, self.s, cfg)))
+        del odds["1-2"]
+        self.assertNotIn("→", render())
+        self.assertIn("三重彩", render())
+        self.s["close"] = True
+        self.assertNotIn("前瞻跟蹤", render())
+        plans[0]["slot"] = 0
+        self.assertNotIn("tracking", view.settings(opts))
