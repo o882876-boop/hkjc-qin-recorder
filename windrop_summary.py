@@ -165,6 +165,13 @@ def settings(data):
             k = {"DBL": 2, "TCE": 3, "QTT": 4}[pool]
             if not k-1 <= count <= 14 or (pool != "DBL" and not (type(slot) is int and 1 <= slot <= k)):
                 return cfg
+            candidate_legs = plan.get("candidate_legs", {})
+            if (not isinstance(candidate_legs, dict)
+                    or (pool == "DBL" and candidate_legs)
+                    or any(n not in {str(i) for i in range(2, 15)}
+                           or type(legs) is not int or not k - 1 <= legs <= 14
+                           for n, legs in candidate_legs.items())):
+                return cfg
         cfg["tracking"] = plans
     return cfg
 
@@ -190,11 +197,12 @@ def tickets(win, q, d, strong, cfg, bankers=None):
     }
     result = {}
     for rule in cfg["alerts"]:
-        h = next((h for h in order if all(h in filters[k] for k in rule["conditions"])), None)
-        if h is None:
+        eligible = [h for h in order if all(h in filters[k] for k in rule["conditions"])]
+        if not eligible:
             continue
         if bankers is not None:
-            bankers[rule["tag"]] = h
+            bankers[rule["tag"]] = eligible
+        h = eligible[0]
         others = [i for i in order if i != h][:cfg["partners"]]
         for pool in rule["pools"]:
             for leg in (others if pool == "Q" else [None]):
@@ -232,9 +240,10 @@ def tracking_lines(n, s, nxt, win, bankers, cfg):
     order = sorted(win, key=lambda h: (win[h], int(h)))
     for plan in cfg.get("tracking", []):
         tag, pool, count = plan["tag"], plan["pool"], plan["legs"]
-        h = bankers.get(tag)
-        if not h:
+        eligible = bankers.get(tag)
+        if not eligible:
             continue
+        h = eligible[0]
         label = _cell(_label(s, h))
         if pool == "DBL":
             if not nxt or (s.get("dbl") or {}).get("none") == "last_race_has_no_double":
@@ -250,12 +259,19 @@ def tracking_lines(n, s, nxt, win, bankers, cfg):
         else:
             k, title = (3, "三重彩") if pool == "TCE" else (4, "四重彩")
             slot = plan["slot"]
-            legs = [i for i in order if i != h][:count]
-            if len(legs) != count:
+            layouts = {1: count, **{int(n): legs for n, legs in plan.get("candidate_legs", {}).items()}}
+            candidates = max(n for n in layouts if n <= len(eligible))
+            count = layouts[candidates]
+            if len(order) <= count:
                 rows.append(f"- {title}　腳數不足，跳過。")
                 continue
-            desc = f"**{title} ({tag})**　固定第 {slot} 名 **{label}**　其餘位互換 {'、'.join(legs)}"
-            bets = math.perm(count, k-1)
+            parts = []
+            for candidate in eligible[:candidates]:
+                legs = [i for i in order if i != candidate][:count]
+                name = _cell(_label(s, candidate))
+                parts.append(f"**{name}**　其餘位互換 {'、'.join(legs)}")
+            desc = f"**{title} ({tag})**　固定第 {slot} 名 " + " ／ ".join(parts)
+            bets = candidates * math.perm(count, k-1)
         rows.append(f"- {desc}　{bets} 注 / ${bets * cfg['unit']}")
     if not rows:
         return []

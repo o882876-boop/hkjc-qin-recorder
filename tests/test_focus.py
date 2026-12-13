@@ -93,3 +93,22 @@ class QuickView(unittest.TestCase):
         self.assertNotIn("前瞻跟蹤", render())
         plans[0]["slot"] = 0
         self.assertNotIn("tracking", view.settings(opts))
+
+    def test_tracking_varies_leg_count_with_available_candidates(self):
+        opts = dict(self.cfg, unit=5, partners=1, rise_limit=1,
+                    alerts=[dict(tag="X", conditions=["qin"], pools=["P"])],
+                    tracking=[dict(pool="TCE", tag="X", slot=1, legs=3,
+                                   candidate_legs={"2": 2})])
+        rows = [{"horse": h, "qin_rise_from_t5_pct": 0} for h in self.win]
+        self.s["windrop_t2"] = {"horses": rows, "flagged": ["2", "3", "1"]}
+        self.s["windrop_dbl_t2"]["horses"] = rows
+        cfg = view.settings(view.settings(opts))
+        output = "\n".join(view.focus(2, self.s, cfg))
+        self.assertIn("固定第 1 名 **3**　其餘位互換 1、4 ／ **1**　其餘位互換 3、4", output)
+        self.assertIn("4 注 / $20", output)
+        self.assertIn("**位置**　3 (X)　共 1 注", output)
+        self.s["windrop_t2"]["flagged"] = ["3"]
+        output = "\n".join(view.focus(2, self.s, cfg))
+        self.assertIn("固定第 1 名 **3**　其餘位互換 1、4、2　6 注 / $30", output)
+        opts["tracking"][0]["candidate_legs"] = {"2": 1}
+        self.assertNotIn("tracking", view.settings(opts))
