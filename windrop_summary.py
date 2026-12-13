@@ -159,17 +159,28 @@ def settings(data):
             if not isinstance(plan, dict) or sum(a["tag"] == plan.get("tag") for a in alerts) != 1:
                 return cfg
             pool, count, slot = plan.get("pool"), plan.get("legs"), plan.get("slot")
-            if pool not in ("DBL", "TCE", "QTT") or pool in seen or type(count) is not int:
+            if pool not in ("DBL", "TCE", "QTT") or type(count) is not int:
                 return cfg
-            seen.add(pool)
             k = {"DBL": 2, "TCE": 3, "QTT": 4}[pool]
-            if not k-1 <= count <= 14 or (pool != "DBL" and not (type(slot) is int and 1 <= slot <= k)):
+            if pool != "DBL" and not (type(slot) is int and 1 <= slot <= k):
                 return cfg
+            extra_slots = plan.get("extra_slots", {})
+            if (not isinstance(extra_slots, dict) or (pool == "DBL" and extra_slots)
+                    or any(p not in {str(i) for i in range(1, k + 1) if i != slot}
+                           or sum(a["tag"] == tag for a in alerts) != 1
+                           for p, tag in extra_slots.items())
+                    or len(set(extra_slots.values()) | {plan["tag"]}) != len(extra_slots) + 1):
+                return cfg
+            open_slots = k - 1 - len(extra_slots)
+            layout_key = (pool, slot, tuple(sorted(extra_slots)))
+            if layout_key in seen or not 1 <= open_slots <= count <= 14:
+                return cfg
+            seen.add(layout_key)
             candidate_legs = plan.get("candidate_legs", {})
             if (not isinstance(candidate_legs, dict)
-                    or (pool == "DBL" and candidate_legs)
+                    or ((pool == "DBL" or extra_slots) and candidate_legs)
                     or any(n not in {str(i) for i in range(2, 15)}
-                           or type(legs) is not int or not k - 1 <= legs <= 14
+                           or type(legs) is not int or not open_slots <= legs <= 14
                            for n, legs in candidate_legs.items())):
                 return cfg
         cfg["tracking"] = plans
@@ -259,6 +270,27 @@ def tracking_lines(n, s, nxt, win, bankers, cfg):
         else:
             k, title = (3, "三重彩") if pool == "TCE" else (4, "四重彩")
             slot = plan["slot"]
+            extra_slots = plan.get("extra_slots", {})
+            if extra_slots:
+                if any(not bankers.get(extra_tag) for extra_tag in extra_slots.values()):
+                    continue
+                fixed = {slot: (tag, h)}
+                fixed.update({int(p): (t, bankers[t][0]) for p, t in extra_slots.items()})
+                excluded = {horse for _, horse in fixed.values()}
+                if len(excluded) != len(fixed):
+                    continue
+                legs = [i for i in order if i not in excluded][:count]
+                if len(legs) != count:
+                    rows.append(f"- {title}　腳數不足，跳過。")
+                    continue
+                positions = "　".join(
+                    f"固定第 {p} 名 **{_cell(_label(s, horse))}** ({t})"
+                    for p, (t, horse) in sorted(fixed.items()))
+                remaining = [i for i in range(1, k + 1) if i not in fixed]
+                label = f"第 {remaining[0]} 名" if len(remaining) == 1 else "其餘位互換"
+                bets = math.perm(count, len(remaining))
+                rows.append(f"- **{title}**　{positions}　{label} {'、'.join(legs)}　{bets} 注 / ${bets * cfg['unit']}")
+                continue
             layouts = {1: count, **{int(n): legs for n, legs in plan.get("candidate_legs", {}).items()}}
             candidates = max(n for n in layouts if n <= len(eligible))
             count = layouts[candidates]
