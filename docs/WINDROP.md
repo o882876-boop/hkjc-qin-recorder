@@ -170,3 +170,22 @@ and no odds, take-out or payout were modelled.
 unchanged (WIN price now + Quinella lead, no WIN momentum) and every validation block is marked `unvalidated`. It has no share path and no rise
 fields. Predictions at t5, t3, t2 and t1 gain two information-only fields when a t10 board exists: `qin_move_pct_t10_to_now` (Quinella share now /
 share at t10 - 1) and `win_move_pct_t10_to_now` (WIN price shortening since t10). They are not scored and change no score, rank or flag.
+
+
+## Forward scorecard for the private T-2 rules (added 2026-12-15)
+
+`python3 research/windrop/forward_scorecard.py --data <odds-data checkout> [--freeze-from YYYY-MM-DD] [--out scorecard.md]` rebuilds the A / B / C
+bets and the tracked Tierce layouts of `config/summary.json` for every stored race with the same `windrop_summary` code the live page uses,
+settles them with official dividends and prints one markdown page: per rule and period, the same bets without the top payout, a bootstrap
+chance of ROI > 0, per-day hits, and same-race controls (favourite place, favourite quinella, lowest 10-20x win, favourite Tierce).
+
+Periods are fixed in the script: DEV (up to 2026-12-09, the days the rules were tuned on), MID (in between, rule freeze unconfirmed),
+FORWARD (from `--freeze-from`, default 2026-12-16). The verdict section stays "no verdict" until 60 forward races have an A pick, then
+passes only if the Tierce A hit rate beats the 7% long-run baseline (one-sided binomial P < 0.05) **and** the net without the single top
+payout is positive. Do not change a rule, threshold or layout before that. Run it after each race day; one day is about 5 A races.
+
+`official_dividends.csv.gz` is missing every race whose result page was captured mid-meeting (the daily job never re-plans a meeting it has
+already preserved): 2026-11-22 R5-11, 2026-12-06 R7-11 and 2026-12-09 R4-9 were affected. The scorecard also reads
+`racing-data/official_dividends_backfill*.csv` (same columns; rows only fill gaps, they never override an official row). Races whose
+dividends are still missing are settled from the final board (`approx`); a Tierce hit with no dividend at all is left out of the return.
+Also: finishing positions of scratched runners are 0 in `post-race/`; always exclude them before taking the first three.
