@@ -9,6 +9,7 @@ Eight snapshots per race N (N >= 2):
 Race 1 only has t10, t5, t3, t2, t1 and after_start.
 """
 import base64
+import hashlib
 import gzip
 import itertools
 import json
@@ -444,6 +445,34 @@ def predict_outcome(pred, pts, wpts):
     return out
 
 
+def config_fingerprint(config):
+    """Identity of the private rule file in force: SHA-256 of its canonical JSON, never the rules themselves."""
+    if not isinstance(config, dict):
+        return None
+    text = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "source": "config/summary.json",
+            "loaded_at": now().isoformat()}
+
+
+RESULT_KINDS = ("WIN", "PLA", "QIN", "QPL", "FCT", "TCE", "TRI", "QTT")
+
+
+def result_record(day, venue, meeting_id, n, pools, captured):
+    """Settled single-race pools of race n as stored after the result (raw nodes, so the shape is never guessed).
+    Returns (record, complete): complete when every requested pool is settled (payout or refund)."""
+    got = {}
+    for pool in pools or []:
+        legs = (pool.get("leg") or {}).get("races") or []
+        kind = pool.get("oddsType")
+        if kind in RESULT_KINDS and len(legs) == 1 and int(legs[0]) == n and pool.get("id") == f"{meeting_id}{kind}{n}":
+            got[kind] = {"status": pool.get("status"), "sell_status": pool.get("sellStatus"),
+                         "last_update": pool.get("lastUpdateTime"), "odds_last_update": pool.get("oddsLastUpdateTime"),
+                         "nodes": pool.get("oddsNodes") or []}
+    complete = bool(got) and all(settled(p) for p in got.values()) and set(got) >= {"WIN", "QIN"}
+    return ({"schema": 1, "date": day, "venue": venue, "meeting_id": meeting_id, "race": n,
+             "captured_at": captured.isoformat(), "pools": got, "complete": complete}, complete)
+
+
 def pool_open(pool):
     return upper(pool.get("sellStatus")) == "START_SELL" and not settled(pool)
 
@@ -500,6 +529,8 @@ class Recorder:
         """{"pools": {...}} for race n (only the requested pool types that HKJC reported), or {} when none."""
         got = {k: v for k, v in (self.pool_inv.get(n) or {}).items() if k in kinds}
         return {"pools": got} if got else {}
+
+    config_info = None        # fingerprint of the rule file in force, set by main(); stamped on every race record
 
     # ---- persistence for hand-over between runs ----
     def dump(self):
@@ -1100,6 +1131,7 @@ class Recorder:
         iso = lambda t: t.isoformat() if isinstance(t, datetime) else None
         return {"schema": 2, "date": day, "venue": venue, "meeting_id": meeting_id, "race": n,
                 "post_time": iso(s.get("post")), "rollover_from_race": rollover_from,
+                "config": self.config_info,
                 "events": {"stop_sell": iso(s.get("close")), "off": iso(s.get("start")),
                            "off_anchor": s.get("start_anchor"), "win_payout": iso(s.get("paid")),
                            "result": iso(s.get("finish")), "first_observed": iso(s.get("first_seen"))},
@@ -1416,6 +1448,38 @@ def pause(recorder, spent):
     time.sleep(wait)
 
 
+RESULT_GIVE_UP = timedelta(minutes=40)
+
+
+def read_result_pools(day, venue, n):
+    return hkjc(QUERY, {"date": day, "venueCode": venue, "raceNo": n, "oddsTypes": list(RESULT_KINDS)})["raceMeetings"][0]["pmPools"]
+
+
+def publish_results(recorder, archive, day, venue, meeting_id):
+    """After a race has its result, store the settled pools (dividends) once. Isolated: never disturbs recording."""
+    for n in sorted(recorder.state):
+        s = recorder.state[n]
+        if s.get("results_saved") or s.get("results_gave_up") or "published" not in s or not s.get("finish"):
+            continue
+        try:
+            captured = now()
+            pools = read_result_pools(day, venue, n)
+            record, complete = result_record(day, venue, meeting_id, n, pools, captured)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+            log(f"R{n} result pools not read ({type(error).__name__})")
+            continue
+        late = captured - s["finish"] > RESULT_GIVE_UP
+        if late and not record["pools"]:
+            s["results_gave_up"] = True
+            log(f"R{n}: no settled pools after {RESULT_GIVE_UP}; giving up")
+        elif complete or late:
+            record["complete"] = complete
+            if archive.put(f"qin-results/{day}_{venue}/race-{n:02}-{archive.run}.json",
+                           record, f"Archive settled pools R{n}"):
+                s["results_saved" if complete else "results_gave_up"] = True
+                log(f"R{n} settled pools archived ({'complete' if complete else 'partial'}): {sorted(record['pools'])}")
+
+
 def settle_doubles(recorder, archive, day, venue, meeting_id, attempts=4):
     """Write every Double that is still open when the run ends; a failed write is retried, never dropped."""
     recorder.finish_dbl()
@@ -1525,7 +1589,11 @@ def main():
         return
     recorder = Recorder.load(handoff["state"]) if handoff else Recorder()
     try:
-        archive.summary_config = windrop_summary.settings(archive.read("config/summary.json"))
+        raw_config = archive.read("config/summary.json")
+        archive.summary_config = windrop_summary.settings(raw_config)
+        recorder.config_info = config_fingerprint(raw_config)
+        if recorder.config_info:
+            recorder.config_info["valid"] = bool(archive.summary_config)
     except (OSError, ValueError, TypeError, KeyError):
         archive.summary_config = None
     if not archive.summary_config:
@@ -1596,7 +1664,11 @@ def main():
                     recorder.state[n]["published"] = archive.run
                     got = [k for k in POINTS if record["points"][k]]
                     log(f"Race {n} archived: {len(got)}/{len(POINTS)} points {got}; missing {record['missing'] or 'none'}; WIN missing {record['win_missing'] or 'none'}")
-        if all("published" in recorder.state.get(int(r["no"]), {}) for r in meeting["races"]):
+        publish_results(recorder, archive, day, venue, meeting_id)
+        if all("published" in recorder.state.get(int(r["no"]), {}) for r in meeting["races"]) and (
+                captured > last_post + RESULT_GIVE_UP or all(
+                    recorder.state.get(int(r["no"]), {}).get("results_saved") or recorder.state.get(int(r["no"]), {}).get("results_gave_up")
+                    for r in meeting["races"])):
             settle_doubles(recorder, archive, day, venue, meeting_id)
             publish_summary(recorder, archive, day, venue, force=True)
             publish_momentum(recorder, archive, day, venue, force=True)

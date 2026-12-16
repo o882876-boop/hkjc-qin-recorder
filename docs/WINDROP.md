@@ -189,3 +189,15 @@ already preserved): 2026-11-22 R5-11, 2026-12-06 R7-11 and 2026-12-09 R4-9 were 
 `racing-data/official_dividends_backfill*.csv` (same columns; rows only fill gaps, they never override an official row). Races whose
 dividends are still missing are settled from the final board (`approx`); a Tierce hit with no dividend at all is left out of the return.
 Also: finishing positions of scratched runners are 0 in `post-race/`; always exclude them before taking the first three.
+
+## Rule fingerprint and settled pools (added 2026-12-16)
+
+- Every `qin-history` race record now carries `config`: `{"sha256", "source", "loaded_at", "valid"}`. The hash is the
+  SHA-256 of the canonical JSON of the private `config/summary.json` read when the run started; the rules themselves are
+  never written. `valid` is false when the file failed `windrop_summary.settings`. A rule freeze can be proven by every
+  forward race carrying the same hash. A mid-meeting change of the file is only seen by the next run (the file is read once).
+- After each race's result the recorder reads that race's settled pools (WIN, PLA, QIN, QPL, FCT, TCE, TRI, QTT) once and
+  stores the raw nodes in `qin-results/<date>_<venue>/race-NN-<run>.json` (`complete` = every returned pool settled and
+  WIN and QIN present). It gives up 40 minutes after the result and writes nothing if no pool came back. The node layout of
+  a settled pool has not been confirmed against a live payout yet, so the raw nodes are kept as served; check the first
+  meeting's files before building a parser on them.

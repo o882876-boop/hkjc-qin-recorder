@@ -304,6 +304,11 @@ class FakeArchive:
 
 class MainLoop(unittest.TestCase):
     dbl_source = staticmethod(lambda races, t: [])     # Double pools served by the fake source
+    # settled pools served after a race; tests that exercise the give-up path replace it with `lambda races, t, n: []`
+    result_source = staticmethod(lambda races, t, n: [
+        {"id": f"{MID}{kind}{n}", "oddsType": kind, "status": "PAYOUT", "sellStatus": "STOP_SELL", "leg": {"races": [n]},
+         "lastUpdateTime": "x", "oddsLastUpdateTime": "x", "oddsNodes": [{"combString": "01", "oddsValue": "12.5"}]}
+        for kind in ("WIN", "QIN")])
 
     def run_main(self, races, start, run_id, limit=None):
         clock = {"t": start}
@@ -314,6 +319,7 @@ class MainLoop(unittest.TestCase):
         rec.odds_pools = lambda day, venue, kinds=("QIN", "WIN"): [{"pmPools": (
             self.dbl_source(races, clock["t"]) if tuple(kinds) == ("DBL",) else meeting_at(races, clock["t"])[1])}]
         rec.Archive = FakeArchive
+        rec.read_result_pools = lambda day, venue, n: self.result_source(races, clock["t"], n)
         os.environ.update(GITHUB_RUN_ID=run_id, PRIVATE_DATA_REPO="x/y", PRIVATE_DATA_TOKEN="z")
         if limit:
             rec.SOFT_HANDOFF, rec.HARD_HANDOFF = limit, limit + M(15)
@@ -322,21 +328,35 @@ class MainLoop(unittest.TestCase):
 
     def setUp(self):
         self.saved = (rec.now, rec.time.sleep, rec.time.monotonic, rec.calendar, rec.odds_pools, rec.Archive,
-                      rec.SOFT_HANDOFF, rec.HARD_HANDOFF)
+                      rec.SOFT_HANDOFF, rec.HARD_HANDOFF, rec.read_result_pools)
         FakeArchive.files = {}
 
     def tearDown(self):
         (rec.now, rec.time.sleep, rec.time.monotonic, rec.calendar, rec.odds_pools, rec.Archive,
-         rec.SOFT_HANDOFF, rec.HARD_HANDOFF) = self.saved
+         rec.SOFT_HANDOFF, rec.HARD_HANDOFF, rec.read_result_pools) = self.saved
 
     def races(self):
         return sorted(p for p in FakeArchive.files if p.startswith("qin-history/") and "/race-" in p)
+
+    def test_settled_pools_are_archived_once_per_race(self):
+        races = card(3)
+        self.run_main(races, P1 - M(48), "400")
+        results = sorted(p for p in FakeArchive.files if p.startswith("qin-results/"))
+        self.assertEqual(len(results), 3)
+        saved = json.loads(FakeArchive.files[results[0]])
+        self.assertTrue(saved["complete"])
+        self.assertEqual(sorted(saved["pools"]), ["QIN", "WIN"])
+
+    def test_no_settled_pools_gives_up_without_blocking_the_run_or_writing_empty_files(self):
+        self.result_source = staticmethod(lambda races, t, n: [])
+        self.run_main(card(2), P1 - M(48), "401")
+        self.assertEqual([p for p in FakeArchive.files if p.startswith("qin-results/")], [])
 
     def test_full_meeting_then_queued_run_exits_without_duplicates(self):
         races = card(9)
         end = self.run_main(races, P1 - M(48), "100")
         self.assertEqual(len(self.races()), 9)
-        self.assertLess(end, P1 + M(30 * 8 + 2))
+        self.assertLess(end, P1 + M(30 * 8 + 10))   # the last race's settled pools are read after its result
         self.run_main(races, end + M(1), "101")
         self.assertEqual(len(self.races()), 9, "queued run must not re-archive")
         for path in self.races():
