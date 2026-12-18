@@ -560,6 +560,7 @@ class Recorder:
                     s.pop("pair_cutoff", None)
                     s.pop("forward_candidates", None)
                     s.pop("forward_qpl_poll", None)
+                    s.pop("forward_drafts", None)
                 s["post"] = post
             seen = (status, upper(qin.get("sellStatus")), upper(qin.get("status")), upper(win.get("status")))
             if seen != tuple(s.get("seen") or ()):
@@ -720,8 +721,21 @@ class Recorder:
                     candidate["outgoing"] = {"DBL": pending, "WIN": win_board(pool, following, captured)}
             candidates = s.setdefault("forward_candidates", {})
             earlier = candidates.get(stage)
-            if not earlier or stamp(earlier["observed_at"]) < captured:
-                candidates[stage] = candidate
+            if earlier and stamp(earlier["observed_at"]) >= captured:
+                continue
+            clock = max(captured, now())
+            if clock > target:
+                continue
+            candidates[stage] = candidate
+            draft = cross_pool_forward.build(stage, s, clock, precompute=True)
+            ready = max(clock, now())
+            if ready <= target:
+                draft["signal_ready_at"] = ready.isoformat()
+                s.setdefault("forward_drafts", {})[stage] = draft
+            elif earlier:
+                candidates[stage] = earlier
+            else:
+                candidates.pop(stage, None)
 
     @staticmethod
     def observe_pair_cutoff(s, race, qin, win, qpl, captured):
@@ -1417,7 +1431,7 @@ def publish_forward(recorder, archive, day, venue, meeting_id, captured):
                     log(f"Cross-pool research R{n} {stage} stored ({record['status']})")
                     continue
             else:
-                payload = cross_pool_forward.build(stage, state, max(captured, now()))
+                payload = cross_pool_forward.finish(stage, state, max(captured, now()))
                 payload.update(day=day, venue=venue, race=n, meeting_id=meeting_id, archive_run=archive.run)
             path = f"{prediction_folder(day, venue)}/{cross_pool_forward.VERSION}/race-{n:02}-{stage}.json"
             task = recorder.research_executor.submit(store_forward, archive, path, payload)

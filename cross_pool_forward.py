@@ -177,7 +177,7 @@ def patterns(win_pct, qin, qpl, incoming):
     return hits
 
 
-def build(stage, state, frozen_at):
+def build(stage, state, frozen_at, *, precompute=False):
     post = state["post"]
     target = post - timedelta(minutes=STAGES[stage])
     stages = ("A",) if stage == "A" else ("A", "B")
@@ -190,8 +190,9 @@ def build(stage, state, frozen_at):
     inputs.update({key: captured.get(key) or {} for key in stages})
     path, issues = {}, {}
     t5 = post - timedelta(minutes=5)
+    open_window = target - WINDOW <= frozen_at <= target if precompute else target <= frozen_at <= target + WINDOW
     offline = (state.get("void") or state.get("close") or state.get("start") or state.get("suspended_now")
-               or state.get("research_open") is False or not target <= frozen_at <= target + WINDOW)
+               or state.get("research_open") is not True or not open_window)
     for pool in POOLS:
         seq = [x.get(pool) for x in inputs.values()]
         if offline:
@@ -252,3 +253,16 @@ def build(stage, state, frozen_at):
                              for point, pools in inputs.items()},
             "double_timing": {side: {pool: metadata(x.get(pool), target) for pool in ("DBL", "WIN")}
                               for side, x in (("incoming", incoming), ("outgoing", outgoing))}}
+
+
+def finish(stage, state, at):
+    """Lock the last signal actually calculated by the cutoff, or preserve the field as PASS."""
+    target = state["post"] - timedelta(minutes=STAGES[stage])
+    draft = state.get("forward_drafts", {}).get(stage)
+    ready = timestamp(draft.get("signal_ready_at")) if draft else None
+    if (draft and ready and timestamp(draft["cutoff"]) == target and ready <= target
+            and target <= at <= target + WINDOW and state.get("research_open") is True
+            and not any(state.get(k) for k in ("close", "start", "void", "suspended_now"))):
+        return {**draft, "frozen_at": at.isoformat()}
+    record = build(stage, {**state, "research_open": False}, at)
+    return {**record, "signal_ready_at": None, "reason": "no_draft_confirmed_by_cutoff_or_no_live_freeze"}

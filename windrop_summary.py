@@ -544,6 +544,8 @@ def forward_section(day, state, cfg):
         tag = "PASS" if record["status"] == "PASS" else f"{len(horses)} 匹研究型態"
         out += [f"<details{' open' if index < 2 else ''}><summary>R{n} {stage} · {tag}</summary>", "",
                 f"截止 {record['cutoff'][11:19]}，封存計算 {record['frozen_at'][11:23]} HKT。{negative} 匹未觸發，{unavailable} 匹因資料缺漏未能判斷。", ""]
+        if record.get("signal_ready_at"):
+            out += [f"截止前完成計算 {record['signal_ready_at'][11:23]} HKT。", ""]
         if record["issues"]:
             out += ["資料品質　" + "；".join(f"{k} {v}" for k, v in record["issues"].items()), ""]
         for point, info in record['timing'].items():

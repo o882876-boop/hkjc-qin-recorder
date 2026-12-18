@@ -66,6 +66,21 @@ class CrossPoolForwardTest(unittest.TestCase):
         self.assertEqual(late['status'], 'PASS')
         self.assertEqual({r['status'] for r in late['rows']}, {'unavailable'})
 
+    def test_finish_uses_only_draft_ready_before_cutoff(self):
+        s = self.state()
+        cutoff = self.add(s, 'A', 44)
+        before = cutoff - timedelta(seconds=2)
+        draft = forward.build('A', s, before, precompute=True)
+        self.assertIn('qin_leads_win', draft['rows'][0]['types'])
+        draft['signal_ready_at'] = before.isoformat()
+        s['forward_drafts'] = {'A': draft}
+        a = forward.finish('A', s, cutoff + timedelta(seconds=2))
+        self.assertEqual(a['signal_ready_at'], before.isoformat())
+        draft['signal_ready_at'] = (cutoff + timedelta(microseconds=1)).isoformat()
+        after = forward.finish('A', s, cutoff + timedelta(seconds=2))
+        self.assertEqual(after['status'], 'PASS')
+        self.assertEqual({r['status'] for r in after['rows']}, {'unavailable'})
+
     def test_pass_archive_created_once_and_existing_record_read_back(self):
         archive = object.__new__(Archive)
         archive.ok_once = False
