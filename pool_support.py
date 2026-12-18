@@ -68,8 +68,15 @@ def support_path(points, win, runners):
             exact.append((a, b, key))
     if any(sum(h in (a, b) for a, b, _ in exact) * 4 < 3 * (len(field) - 1) for h in field):
         return None
-    return {name: qin_shares({key: board["odds"][key] for _, _, key in exact})
-            for name, board in points.items()}
+    paths = {name: qin_shares({key: board["odds"][key] for _, _, key in exact})
+             for name, board in points.items()}
+    counts = {}
+    for horse in runners:
+        keys = [key for a, b, key in exact if horse in (a, b)]
+        counts[horse] = (sum(points["t3"]["odds"][key] < points["t5"]["odds"][key] for key in keys),
+                         sum(points["t2"]["odds"][key] < points["t3"]["odds"][key] for key in keys),
+                         len(keys))
+    return paths, counts
 
 
 def compare(state, config):
@@ -87,12 +94,22 @@ def compare(state, config):
 
     available = {}
     signals = {}
+    evidence = {}
+    cutoff = post - timedelta(minutes=POINTS["t2"])
+    latest_read = timestamp(win["t2"]["observed_at"])
     for pool, key in (("QIN", "points"), ("QPL", "qpl_points")):
         paired = boards(state.get(key) or {}, post, close)
-        path = support_path(paired, win, runners)
-        available[pool] = path is not None
-        if path is None:
+        comparable = support_path(paired, win, runners)
+        available[pool] = comparable is not None
+        if comparable is None:
             continue
+        path, counts = comparable
+        latest_read = max(latest_read, timestamp(paired["t2"]["observed_at"]))
+        for horse in runners:
+            evidence.setdefault(horse, {})[pool] = {
+                "shares": tuple(100 * path[point][horse] for point in POINTS),
+                "pair_drops": counts[horse],
+            }
         for h in runners:
             prices = [win[point]["odds"][h] for point in POINTS]
             if not all(valid_price(value) for value in prices):
@@ -104,4 +121,5 @@ def compare(state, config):
             pullback = 100 * (1 - latest / check)
             if rise >= config["min_rise_pct"] and latest > early and pullback <= config["max_pullback_pct"]:
                 signals.setdefault(h, {})[pool] = tuple(100 * value for value in (early, check, latest))
-    return {"available": available, "signals": signals}
+    return {"available": available, "signals": signals, "evidence": evidence,
+            "cutoff": cutoff, "latest_read": latest_read}

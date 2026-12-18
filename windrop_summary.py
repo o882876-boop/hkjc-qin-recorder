@@ -366,30 +366,58 @@ def pool_support_lines(s, cfg, order, double_flags):
         return []
     title = POOL_WATCH_TITLE
     result = pool_support.compare(s, cfg["pool_support_watch"])
+    cut = s.get("pair_cutoff") or {}
+    archived = pool_support.timestamp(cut.get("observed_at"))
+    if archived:
+        pools = "／".join(label for k, label in (("WIN", "獨贏"), ("QIN", "連贏"), ("QPL", "位置Q")) if k in cut)
+        cutoff_note = f"截止前實收 {archived:%H:%M:%S} HKT · {pools}，保留作前瞻驗證。"
+    else:
+        cutoff_note = "未存到截止前同步盤。"
     if not result:
-        return ["", title + "　獨贏快照不足、過舊或出馬有變"]
+        return ["", title + "　無有效訊號｜獨贏快照不足、過舊或出馬有變", cutoff_note]
     available = result["available"]
     labels = {"QIN": "連贏", "QPL": "位置Q"}
     status = "、".join(labels[pool] + ("可比" if ok else "資料不足") for pool, ok in available.items())
-    out = ["", title + "　" + status]
+    out = ["", title + "　無已驗證訊號｜" + status, cutoff_note]
+    lag = (result["latest_read"] - result["cutoff"]).total_seconds()
+    if lag > 0:
+        out.append(f"最後一池在預定 T-2 後 {lag:.2f} 秒取得，以下只作名義 T-2 觀察。")
     signals = result["signals"]
     if not signals:
         if any(available.values()):
-            out.append("未見符合條件的馬。")
+            out.append("舊觀察門檻亦無匹配馬。")
         return out
-    out += ["", "| 馬匹 | 獨贏 T-5→T-3→T-2 | 連贏佔比 | 位置Q佔比 | 另有孖寶標出 |",
-            "|---|---|---|---|---|"]
+    out += ["", "| 馬匹 | 獨贏 T-2／兩窗變幅 | 連贏佔比與縮價配搭 | 位置Q佔比與縮價配搭 | 孖寶支持 | 觸發與持續性 |",
+            "|---|---|---|---|---|---|"]
+    early_double = s.get("windrop_dbl_first")
+    early_flags = set(_flagged(early_double)) if _ok(early_double) else set()
 
-    def path(values):
-        return "→".join(f"{value:.1f}%" for value in values) if values else "—"
+    def describe(detail):
+        if not detail:
+            return "資料不足"
+        a, b, c = detail["shares"]
+        first, second, total = detail["pair_drops"]
+        return f"{a:.1f}→{b:.1f}→{c:.1f}%（{c-a:+.2f} 百分點；縮價 {first}/{total}→{second}/{total}）"
 
     for horse in order:
         if horse not in signals:
             continue
-        support = signals[horse]
-        prices = "→".join(f"{s['win_points'][point]['odds'][horse]:g}" for point in pool_support.POINTS)
-        extra = "有" if horse in double_flags else "—"
-        out.append(f"| {_cell(_label(s, horse))} | {prices} | {path(support.get('QIN'))} | {path(support.get('QPL'))} | {extra} |")
+        details = result["evidence"][horse]
+        prices = [s["win_points"][point]["odds"][horse] for point in pool_support.POINTS]
+        early, late = (100 * (1 - a / b) for a, b in ((prices[1], prices[0]), (prices[2], prices[1])))
+        odds = f"{prices[2]:g}／{early:+.1f}%、{late:+.1f}%（正為縮價）"
+        hits = []
+        for pool, (a, b, c) in signals[horse].items():
+            duration = "持續" if c >= b else f"回吐 {100 * (1-c/b):.1f}%"
+            hits.append(f"{labels[pool]}先升 {100*(b/a-1):+.1f}%、{duration}")
+        tags = []
+        if horse in early_flags:
+            tags.append("早段有標")
+        if horse in double_flags:
+            tags.append("T-2 有標")
+        double = "／".join(tags) or ("未標" if _ok(early_double) or _ok(s.get("windrop_dbl_t2")) else "資料不足")
+        out.append(f"| {_cell(_label(s, horse))} | {odds} | {describe(details.get('QIN'))} | "
+                   f"{describe(details.get('QPL'))} | {double} | {'；'.join(hits)} |")
     return out
 
 

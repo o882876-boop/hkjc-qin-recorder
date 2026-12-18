@@ -66,7 +66,10 @@ class PoolSupport(unittest.TestCase):
         state = fixture()
         text = windrop_summary.build_summary("2026-11-11", "HV", {1: state}, CONFIG)
         self.assertIn(windrop_summary.POOL_WATCH_TITLE, text)
-        self.assertIn("1 測試馬 | 8→8→8", text)
+        self.assertIn("1 測試馬 | 8／+0.0%", text)
+        self.assertIn("無已驗證訊號", text)
+        self.assertIn("縮價", text)
+        self.assertIn("觸發與持續性", text)
         self.assertNotIn(windrop_summary.POOL_WATCH_TITLE,
                          windrop_summary.build_summary("2026-11-11", "HV", {1: state}))
 
@@ -96,6 +99,24 @@ class PoolSupport(unittest.TestCase):
         target, text, _ = archive.put_text.call_args.args
         self.assertEqual(target, "predictions/2026-11-11_HV/summary.md")
         self.assertIn(windrop_summary.POOL_WATCH_TITLE, text)
+
+    def test_cutoff_archive_uses_receipt_time_and_keeps_existing_t2(self):
+        rec = recorder.Recorder()
+        races = card(1)
+        cutoff = P1 - M(2)
+        for t in (cutoff-timedelta(seconds=30), cutoff-timedelta(seconds=7), cutoff+timedelta(seconds=1)):
+            meeting, pools = meeting_at(races,t)
+            pools.append(dict(pools[0], oddsType="QPL", id=MID + "QPL1"))
+            for p in pools:
+                p["oddsLastUpdateTime"] = (t-timedelta(seconds=2)).isoformat()
+            rec.observe(meeting,pools,t,pair_cutoff=True)
+        state = rec.state[1]
+        archive = state["pair_cutoff"]
+        self.assertEqual(archive["observed_at"], (cutoff-timedelta(seconds=7)).isoformat())
+        self.assertEqual(archive["cutoff_at"], cutoff.isoformat())
+        self.assertIn("QPL", archive)
+        self.assertGreater(state["points"]["t2"]["observed_at"], archive["observed_at"])
+        self.assertEqual(rec.record(1,"2026-11-11","HV",MID)["pair_cutoff"], archive)
 
     def test_optional_pool_failure_keeps_regular_request(self):
         regular = [{"pmPools": [{"oddsType": "QIN"}]}]

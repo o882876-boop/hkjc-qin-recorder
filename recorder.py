@@ -65,6 +65,7 @@ RACE_OFF = {"CLOSED", "RESULT"}             # race no longer selling: off / fini
 RACE_RESULT = {"RESULT"}
 RACE_VOID = {"VOIDED", "ABANDONED", "ABANDON", "ABANDON_PARTIAL", "CANCELLED", "VOID"}
 RUNNER_OUT = {"SCRATCHED", "SCRATCHEDRESERVED", "STANDBY", "RESERVED"}
+PAIR_CUTOFF_LOOKBACK = timedelta(seconds=25)  # retain an open, synchronized poll before scheduled T-2
 WINDOW = timedelta(seconds=35)              # a snapshot may be taken up to 35 s after its target
 FALLBACK_AGE = timedelta(seconds=60)        # max age of "last open board" used for after_start
 EARLY_STOP = timedelta(minutes=2)           # stop-sell earlier than post-2min is a suspension
@@ -529,7 +530,7 @@ class Recorder:
             state[int(n)] = s
         return cls(state)
 
-    def observe(self, meeting, pmpools, captured):
+    def observe(self, meeting, pmpools, captured, pair_cutoff=False):
         """Update race state from one poll. Returns human-readable transition messages."""
         events = []
         self.pool_inv = pool_investments(meeting)
@@ -549,6 +550,7 @@ class Recorder:
             if post:
                 if s.get("post") and post != s["post"]:
                     events.append(f"R{n} post time changed {s['post']:%H:%M} -> {post:%H:%M}")
+                    s.pop("pair_cutoff", None)
                 s["post"] = post
             seen = (status, upper(qin.get("sellStatus")), upper(qin.get("status")), upper(win.get("status")))
             if seen != tuple(s.get("seen") or ()):
@@ -669,8 +671,37 @@ class Recorder:
             if "after_start" in s["points"]:
                 s["after_start_done"] = True
             self.observe_win(s, race, pools.get((n, "WIN"), {}), captured)
-            self.observe_qpl(s, race, pools.get((n, "QPL"), {}), captured)
+            qpl = pools.get((n, "QPL"), {})
+            self.observe_qpl(s, race, qpl, captured)
+            if pair_cutoff and not s.get("start") and not s.get("close"):
+                self.observe_pair_cutoff(s, race, qin, pools.get((n, "WIN"), {}), qpl, captured)
         return events
+
+    @staticmethod
+    def observe_pair_cutoff(s, race, qin, win, qpl, captured):
+        cutoff = s["targets"]["t2"]
+        if not cutoff - PAIR_CUTOFF_LOOKBACK <= captured <= cutoff:
+            return
+        if not (pool_open(qin) and pool_open(win)):
+            return
+        qboard, wboard = s["board"], win_board(win, race, captured)
+        if not qboard or not wboard or qboard["runners_on_board"] != wboard["runners_on_board"]:
+            return
+
+        def current(data):
+            source = stamp(data.get("source_odds_at")) if data else None
+            return source and timedelta(0) <= captured - source <= timedelta(seconds=60)
+
+        if not current(qboard) or not current(wboard):
+            return
+        points = {"cutoff_at": cutoff.isoformat(), "observed_at": captured.isoformat(),
+                  "QIN": qboard, "WIN": wboard}
+        pboard = board(qpl, race, captured) if pool_open(qpl) else None
+        if current(pboard) and pboard["runners_on_board"] == wboard["runners_on_board"]:
+            points["QPL"] = pboard
+        earlier = s.get("pair_cutoff") or {}
+        if not earlier or stamp(earlier["observed_at"]) < captured:
+            s["pair_cutoff"] = points
 
     @staticmethod
     def observe_qpl(s, race, pool, captured):
@@ -1136,6 +1167,7 @@ class Recorder:
                 "windrop_combined_outcome": windrop_combo_outcomes,
                 "win_points": win_points, "win_missing": win_missing, "win_superseded": s.get("win_superseded", []),
                 "qpl_points": s.get("qpl_points", {}), "qpl_superseded": s.get("qpl_superseded", []),
+                "pair_cutoff": s.get("pair_cutoff"),
                 "superseded": s.get("superseded", []),
                 "suspensions": s.get("suspensions", []), "combinations": rows, "win_runners": win_rows}
 
@@ -1485,6 +1517,8 @@ def paired_pool_due(meetings, at):
             post = stamp(race.get("postTime"))
             if not post or upper(race.get("status")) in RACE_OFF | RACE_VOID:
                 continue
+            if timedelta(minutes=2) <= post - at <= timedelta(minutes=2) + PAIR_CUTOFF_LOOKBACK:
+                return True
             if any(timedelta(minutes=m) - WINDOW <= post - at <= timedelta(minutes=m)
                    for m in PAIR_SUPPORT_POINTS.values()):
                 return True
@@ -1598,7 +1632,7 @@ def main():
                 raise ValueError("meeting not uniquely identified")
             meeting = meetings[0]
             captured = now()
-            for message in recorder.observe(meeting, pools[0]["pmPools"], captured):
+            for message in recorder.observe(meeting, pools[0]["pmPools"], captured, pair_cutoff=bool(watch)):
                 log(message)
             failures = 0
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
