@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import windrop  # noqa: E402  (pure functions, no I/O)
 import windrop_summary  # noqa: E402
 import momentum_summary  # noqa: E402
+from pool_support import POINTS as PAIR_SUPPORT_POINTS  # noqa: E402
 
 HK = ZoneInfo("Asia/Hong_Kong")
 ENDPOINT = "https://info.cld.hkjc.com/graphql/base-get/"
@@ -458,7 +459,7 @@ def pools_by_race(meeting_id, pmpools):
     for pool in pmpools or []:
         legs = (pool.get("leg") or {}).get("races") or []
         kind = pool.get("oddsType")
-        if len(legs) != 1 or kind not in ("QIN", "WIN"):
+        if len(legs) != 1 or kind not in ("QIN", "WIN", "QPL"):
             continue
         number = int(legs[0])
         if pool.get("id") == f"{meeting_id}{kind}{number}":
@@ -668,7 +669,24 @@ class Recorder:
             if "after_start" in s["points"]:
                 s["after_start_done"] = True
             self.observe_win(s, race, pools.get((n, "WIN"), {}), captured)
+            self.observe_qpl(s, race, pools.get((n, "QPL"), {}), captured)
         return events
+
+    @staticmethod
+    def observe_qpl(s, race, pool, captured):
+        if not pool and "qpl_points" not in s:
+            return
+        points = s.setdefault("qpl_points", {})
+        current = board(pool, race, captured) if pool_open(pool) else None
+        for name in PAIR_SUPPORT_POINTS:
+            target = s["targets"][name]
+            previous = points.get(name)
+            if (previous and previous["target_at"] != target.isoformat()
+                    and captured < target and "start" not in s):
+                s.setdefault("qpl_superseded", []).append({"point": name, "snapshot": points.pop(name)})
+            if (current and current["field_check"] == "matches_declared_runners" and name not in points
+                    and not s.get("start") and not s.get("close") and target <= captured <= target + WINDOW):
+                points[name] = {**current, "target_at": target.isoformat(), "basis": "open_board"}
 
     @staticmethod
     def observe_win(s, race, pool, captured):
@@ -1117,6 +1135,7 @@ class Recorder:
                 "windrop_combined": {p: s.get(f"windrop_combo_{p}") for p in windrop.DBL_COMBINED_POINTS},
                 "windrop_combined_outcome": windrop_combo_outcomes,
                 "win_points": win_points, "win_missing": win_missing, "win_superseded": s.get("win_superseded", []),
+                "qpl_points": s.get("qpl_points", {}), "qpl_superseded": s.get("qpl_superseded", []),
                 "superseded": s.get("superseded", []),
                 "suspensions": s.get("suspensions", []), "combinations": rows, "win_runners": win_rows}
 
@@ -1292,6 +1311,12 @@ def publish_summary(recorder, archive, day, venue, force=False):
         last = getattr(recorder, "summary_at", None)
         previous = getattr(recorder, "summary_text", "") or ""
         urgent = ("試行投注提示" in text) != ("試行投注提示" in previous)
+        lead = text.partition("<details>")[0]
+        previous_lead = previous.partition("<details>")[0]
+        watch_title = windrop_summary.POOL_WATCH_TITLE
+        if watch_title in lead and (watch_title not in previous_lead
+                or lead.partition(watch_title)[2].splitlines()[0] != previous_lead.partition(watch_title)[2].splitlines()[0]):
+            urgent = True
         if not force and not urgent and last and now() - last < SUMMARY_MIN_GAP:
             return
         stamp_line = f"_更新 {now().astimezone(HK):%Y-%m-%d %H:%M:%S} HKT_"
@@ -1454,6 +1479,29 @@ def dispatch_successor(why):
     return False
 
 
+def paired_pool_due(meetings, at):
+    for meeting in meetings:
+        for race in meeting["races"]:
+            post = stamp(race.get("postTime"))
+            if not post or upper(race.get("status")) in RACE_OFF | RACE_VOID:
+                continue
+            if any(timedelta(minutes=m) - WINDOW <= post - at <= timedelta(minutes=m)
+                   for m in PAIR_SUPPORT_POINTS.values()):
+                return True
+    return False
+
+
+def race_pools(day, venue, include_qpl):
+    if include_qpl:
+        try:
+            pools = odds_pools(day, venue, ("QIN", "WIN", "QPL"))
+            if len(pools) == 1 and {"QIN", "WIN"} <= {p.get("oddsType") for p in pools[0]["pmPools"]}:
+                return pools
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return odds_pools(day, venue)
+
+
 def todays_meetings(day, at):
     """[(meeting, capture window opens at)] for local meetings today that are not over yet."""
     found = []
@@ -1544,7 +1592,8 @@ def main():
         tick = time.monotonic()
         try:
             meetings = [m for m in calendar(day) if m["venueCode"] == venue]
-            pools = odds_pools(day, venue)
+            watch = (archive.summary_config or {}).get("pool_support_watch")
+            pools = race_pools(day, venue, bool(watch) and paired_pool_due(meetings, now()))
             if len(meetings) != 1 or len(pools) != 1 or meetings[0]["id"] != meeting_id:
                 raise ValueError("meeting not uniquely identified")
             meeting = meetings[0]

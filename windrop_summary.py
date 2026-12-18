@@ -6,10 +6,13 @@ The quick view uses pre-race boards only. Detailed tables retain the original mo
 """
 import math
 
+import pool_support
+
 STATE_TEXT = {"fly": "✅有飛", "tie": "➖打和", "no_fly": "佔比偏弱"}
 QIN_KEYS = ("windrop_t1", "windrop_t2", "windrop_t3", "windrop_t5")
 DBL_KEYS = ("windrop_dbl_t2", "windrop_dbl_t5", "windrop_dbl_first")
 COMBO_KEYS = ("windrop_combo_t2", "windrop_combo_t5")
+POOL_WATCH_TITLE = "**組合彩池先動觀察（T-2）**"
 
 
 def _ok(pred):
@@ -136,6 +139,9 @@ def settings(data):
     if data["lower"] >= data["upper"] or data["min_pct"] > 100:
         return None
     cfg = {k: data[k] for k in keys}
+    watch = pool_support.settings(data.get("pool_support_watch"))
+    if watch:
+        cfg["pool_support_watch"] = watch
     alerts = data.get("alerts")
     if not isinstance(alerts, list) or not alerts:
         return cfg
@@ -355,6 +361,38 @@ def support(win, pairs, cfg):
     return counts
 
 
+def pool_support_lines(s, cfg, order, double_flags):
+    if not cfg or not cfg.get("pool_support_watch"):
+        return []
+    title = POOL_WATCH_TITLE
+    result = pool_support.compare(s, cfg["pool_support_watch"])
+    if not result:
+        return ["", title + "　獨贏快照不足、過舊或出馬有變"]
+    available = result["available"]
+    labels = {"QIN": "連贏", "QPL": "位置Q"}
+    status = "、".join(labels[pool] + ("可比" if ok else "資料不足") for pool, ok in available.items())
+    out = ["", title + "　" + status]
+    signals = result["signals"]
+    if not signals:
+        if any(available.values()):
+            out.append("未見符合條件的馬。")
+        return out
+    out += ["", "| 馬匹 | 獨贏 T-5→T-3→T-2 | 連贏佔比 | 位置Q佔比 | 另有孖寶標出 |",
+            "|---|---|---|---|---|"]
+
+    def path(values):
+        return "→".join(f"{value:.1f}%" for value in values) if values else "—"
+
+    for horse in order:
+        if horse not in signals:
+            continue
+        support = signals[horse]
+        prices = "→".join(f"{s['win_points'][point]['odds'][horse]:g}" for point in pool_support.POINTS)
+        extra = "有" if horse in double_flags else "—"
+        out.append(f"| {_cell(_label(s, horse))} | {prices} | {path(support.get('QIN'))} | {path(support.get('QPL'))} | {extra} |")
+    return out
+
+
 def focus(n, s, cfg, nxt=None):
     if s.get("void"):
         return [f"### R{n}　取消"]
@@ -396,6 +434,7 @@ def focus(n, s, cfg, nxt=None):
         out += ["", "未載入篩選設定，暫只列原有預測。"]
     if point == "t2":
         out += trial_lines(s, win, q, d, strong, cfg, counts, closed, n, nxt)
+        out += pool_support_lines(s, cfg, order, df)
     if point == "t10":
         out += ["", "早段試驗，只供觀察。"]
     if point == "t2" and counts and _ok(d):
