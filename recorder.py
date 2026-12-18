@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -27,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import windrop  # noqa: E402  (pure functions, no I/O)
 import windrop_summary  # noqa: E402
 import momentum_summary  # noqa: E402
+import cross_pool_forward  # noqa: E402
 from pool_support import POINTS as PAIR_SUPPORT_POINTS  # noqa: E402
 
 HK = ZoneInfo("Asia/Hong_Kong")
@@ -173,7 +175,7 @@ def board(pool, race, captured):
     if len(runners) < 2 or len(nodes) != math.comb(len(runners), 2):
         return None
     expected = expected_runners(race)
-    return {"observed_at": captured.isoformat(), "source_odds_at": pool.get("oddsLastUpdateTime"),
+    return {"observed_at": pool.get("_received_at") or captured.isoformat(), "source_odds_at": pool.get("oddsLastUpdateTime"),
             "sell_status": pool.get("sellStatus"), "pool_status": pool.get("status"),
             "runners_on_board": runners,
             "field_check": "matches_declared_runners" if not expected or set(runners) == expected
@@ -495,6 +497,8 @@ def pool_investments(meeting):
 class Recorder:
     def __init__(self, state=None):
         self.state = state or {}
+        self.research_jobs = {}
+        self.research_executor = None
         self.dbl_archived = set()           # leg-1 races whose Double record is already stored
         self.pool_inv = {}                  # latest pool totals from the meeting list, {race: {type: {...}}}
 
@@ -530,7 +534,7 @@ class Recorder:
             state[int(n)] = s
         return cls(state)
 
-    def observe(self, meeting, pmpools, captured, pair_cutoff=False):
+    def observe(self, meeting, pmpools, captured, pair_cutoff=False, forward=False):
         """Update race state from one poll. Returns human-readable transition messages."""
         events = []
         self.pool_inv = pool_investments(meeting)
@@ -547,10 +551,15 @@ class Recorder:
             names = {str(r["no"]): r["name_ch"] for r in race.get("runners") or [] if r.get("no") is not None and r.get("name_ch")}
             if names:
                 s["names"] = names
+            if forward:
+                s["research_field"] = [str(h) for h in sorted(expected_runners(race))]
+                s["research_open"] = (status not in RACE_OFF | RACE_VOID and pool_open(win) and pool_open(qin))
             if post:
                 if s.get("post") and post != s["post"]:
                     events.append(f"R{n} post time changed {s['post']:%H:%M} -> {post:%H:%M}")
                     s.pop("pair_cutoff", None)
+                    s.pop("forward_candidates", None)
+                    s.pop("forward_qpl_poll", None)
                 s["post"] = post
             seen = (status, upper(qin.get("sellStatus")), upper(qin.get("status")), upper(win.get("status")))
             if seen != tuple(s.get("seen") or ()):
@@ -675,7 +684,44 @@ class Recorder:
             self.observe_qpl(s, race, qpl, captured)
             if pair_cutoff and not s.get("start") and not s.get("close"):
                 self.observe_pair_cutoff(s, race, qin, pools.get((n, "WIN"), {}), qpl, captured)
+            if forward and s["research_open"] and not s.get("start") and not s.get("close"):
+                following = races[index + 1] if index + 1 < len(races) else None
+                self.observe_forward(n, s, race, following, pools, qpl, captured)
         return events
+
+    def observe_forward(self, n, s, race, following, pools, qpl, captured):
+        for stage, minutes in cross_pool_forward.STAGES.items():
+            target = s["post"] - timedelta(minutes=minutes)
+            if not target - cross_pool_forward.WINDOW <= captured <= target:
+                continue
+            position = board(qpl, race, captured) if pool_open(qpl) else None
+            s.setdefault("forward_qpl_poll", {})[stage] = {
+                "pool_returned": bool(qpl), "open": pool_open(qpl), "nodes": len(qpl.get("oddsNodes") or ()),
+                "complete_matrix": bool(position), "source_at": qpl.get("oddsLastUpdateTime"),
+                "received_at": qpl.get("_received_at") or captured.isoformat() if qpl else None,
+            }
+            candidate = cross_pool_forward.candidate(
+                win_board(pools.get((n, "WIN"), {}), race, captured), s["board"], position, captured, target)
+            if candidate is None:
+                continue
+            _, previous = self.previous(n)
+            prior_double = previous.get("dbl") or {}
+            prior_win = (previous.get("win_points") or {}).get("after_start")
+            incoming = (prior_double.get("points") or {}).get("after_start") or prior_double.get("last_open")
+            previous_close = previous.get("close") or previous.get("start")
+            if (previous_close and previous_close <= captured and incoming and prior_win
+                    and cross_pool_forward.fresh(incoming, captured) and cross_pool_forward.fresh(prior_win, captured)
+                    and cross_pool_forward.synchronized(incoming, prior_win)):
+                candidate["incoming"] = {"DBL": incoming, "WIN": prior_win}
+            if following and int(following["no"]) == n + 1:
+                pool = pools.get((n + 1, "WIN"), {})
+                pending = (s.get("dbl") or {}).get("last_open")
+                if pending and pool_open(pool):
+                    candidate["outgoing"] = {"DBL": pending, "WIN": win_board(pool, following, captured)}
+            candidates = s.setdefault("forward_candidates", {})
+            earlier = candidates.get(stage)
+            if not earlier or stamp(earlier["observed_at"]) < captured:
+                candidates[stage] = candidate
 
     @staticmethod
     def observe_pair_cutoff(s, race, qin, win, qpl, captured):
@@ -1334,6 +1380,50 @@ def publish_windrops_dbl(recorder, archive, day, venue, meeting_id):
 SUMMARY_MIN_GAP = timedelta(seconds=45)
 
 
+def store_forward(archive, path, payload):
+    if archive.put(path, payload, f"Freeze cross-pool research {payload['stage']} R{payload['race']}"):
+        return archive.read(path)
+    return None
+
+
+def publish_forward(recorder, archive, day, venue, meeting_id, captured):
+    """Queue create-only research files without delaying the production odds polling loop."""
+    if not getattr(archive, "forward_enabled", False):
+        return
+    if recorder.research_executor is None:
+        recorder.research_executor = ThreadPoolExecutor(max_workers=1)
+    for n, state in sorted(recorder.state.items()):
+        post = state.get("post")
+        if not post:
+            continue
+        for stage, minutes in cross_pool_forward.STAGES.items():
+            done = state.setdefault("forward_research", {})
+            if stage in done or captured < post - timedelta(minutes=minutes):
+                continue
+            key = (n, stage)
+            work = recorder.research_jobs.get(key)
+            if work:
+                task, payload = work
+                if not task.done():
+                    continue
+                try:
+                    record = task.result()
+                except (OSError, ValueError, TypeError, SystemExit) as error:
+                    log(f"Cross-pool research write R{n} {stage} failed ({type(error).__name__})")
+                    record = None
+                if record:
+                    done[stage] = record
+                    recorder.research_jobs.pop(key)
+                    log(f"Cross-pool research R{n} {stage} stored ({record['status']})")
+                    continue
+            else:
+                payload = cross_pool_forward.build(stage, state, max(captured, now()))
+                payload.update(day=day, venue=venue, race=n, meeting_id=meeting_id, archive_run=archive.run)
+            path = f"{prediction_folder(day, venue)}/{cross_pool_forward.VERSION}/race-{n:02}-{stage}.json"
+            task = recorder.research_executor.submit(store_forward, archive, path, payload)
+            recorder.research_jobs[key] = task, payload
+
+
 def publish_summary(recorder, archive, day, venue, force=False):
     """Keep `predictions/<date>_<venue>/summary.md` current: rewritten when its content changed, at most every 45 seconds. Never raises."""
     try:
@@ -1343,6 +1433,9 @@ def publish_summary(recorder, archive, day, venue, force=False):
         last = getattr(recorder, "summary_at", None)
         previous = getattr(recorder, "summary_text", "") or ""
         urgent = ("試行投注提示" in text) != ("試行投注提示" in previous)
+        forward_title = windrop_summary.FORWARD_TITLE
+        if forward_title in text and text.partition(forward_title)[2].splitlines()[:2] != previous.partition(forward_title)[2].splitlines()[:2]:
+            urgent = True
         lead = text.partition("<details>")[0]
         previous_lead = previous.partition("<details>")[0]
         watch_title = windrop_summary.POOL_WATCH_TITLE
@@ -1511,12 +1604,14 @@ def dispatch_successor(why):
     return False
 
 
-def paired_pool_due(meetings, at):
+def paired_pool_due(meetings, at, forward=False):
     for meeting in meetings:
         for race in meeting["races"]:
             post = stamp(race.get("postTime"))
             if not post or upper(race.get("status")) in RACE_OFF | RACE_VOID:
                 continue
+            if forward and timedelta(minutes=3) <= post - at <= timedelta(minutes=3) + cross_pool_forward.WINDOW:
+                return True
             if timedelta(minutes=2) <= post - at <= timedelta(minutes=2) + PAIR_CUTOFF_LOOKBACK:
                 return True
             if any(timedelta(minutes=m) - WINDOW <= post - at <= timedelta(minutes=m)
@@ -1525,11 +1620,27 @@ def paired_pool_due(meetings, at):
     return False
 
 
-def race_pools(day, venue, include_qpl):
+def race_pools(day, venue, include_qpl, clock=None):
     if include_qpl:
         try:
             pools = odds_pools(day, venue, ("QIN", "WIN", "QPL"))
+            received = clock() if clock else None
             if len(pools) == 1 and {"QIN", "WIN"} <= {p.get("oddsType") for p in pools[0]["pmPools"]}:
+                if received is None or any(p.get("oddsType") == "QPL" for p in pools[0]["pmPools"]):
+                    if received:
+                        pools[0]["received_at"] = received
+                    return pools
+                # Keep WIN/QIN usable if the QPL-only request fails or returns no complete board.
+                try:
+                    separate = odds_pools(day, venue, ("QPL",))
+                    if received and len(separate) == 1:
+                        qpl_at = clock().isoformat()
+                        pools[0]["pmPools"] += [dict(p, _received_at=qpl_at) for p in separate[0]["pmPools"]
+                                                if p.get("oddsType") == "QPL"]
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    pass
+                if received:
+                    pools[0]["received_at"] = received
                 return pools
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
@@ -1608,6 +1719,8 @@ def main():
     recorder = Recorder.load(handoff["state"]) if handoff else Recorder()
     try:
         archive.summary_config = windrop_summary.settings(archive.read("config/summary.json"))
+        start_day = (archive.summary_config or {}).get("forward_research_start")
+        archive.forward_enabled = bool(start_day and day >= start_day)
     except (OSError, ValueError, TypeError, KeyError):
         archive.summary_config = None
     if not archive.summary_config:
@@ -1627,12 +1740,14 @@ def main():
         try:
             meetings = [m for m in calendar(day) if m["venueCode"] == venue]
             watch = (archive.summary_config or {}).get("pool_support_watch")
-            pools = race_pools(day, venue, bool(watch) and paired_pool_due(meetings, now()))
+            forward = getattr(archive, "forward_enabled", False)
+            pools = race_pools(day, venue, (bool(watch) or forward) and paired_pool_due(meetings, now(), forward),
+                               clock=now if forward else None)
             if len(meetings) != 1 or len(pools) != 1 or meetings[0]["id"] != meeting_id:
                 raise ValueError("meeting not uniquely identified")
             meeting = meetings[0]
-            captured = now()
-            for message in recorder.observe(meeting, pools[0]["pmPools"], captured, pair_cutoff=bool(watch)):
+            captured = pools[0].get("received_at") or now()
+            for message in recorder.observe(meeting, pools[0]["pmPools"], captured, pair_cutoff=bool(watch), forward=forward):
                 log(message)
             failures = 0
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -1646,6 +1761,10 @@ def main():
             if now() - started > HARD_HANDOFF:
                 break
             continue
+        try:
+            publish_forward(recorder, archive, day, venue, meeting_id, captured)
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            log(f"Cross-pool research skipped ({type(error).__name__})")
         publish_predictions(recorder, archive, day, venue, meeting_id)
         publish_windrops(recorder, archive, day, venue, meeting_id)
         publish_windrops_dbl(recorder, archive, day, venue, meeting_id)

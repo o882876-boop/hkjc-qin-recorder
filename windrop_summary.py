@@ -7,11 +7,13 @@ The quick view uses pre-race boards only. Detailed tables retain the original mo
 import math
 
 import pool_support
+import cross_pool_forward
 
 STATE_TEXT = {"fly": "✅有飛", "tie": "➖打和", "no_fly": "佔比偏弱"}
 QIN_KEYS = ("windrop_t1", "windrop_t2", "windrop_t3", "windrop_t5")
 DBL_KEYS = ("windrop_dbl_t2", "windrop_dbl_t5", "windrop_dbl_first")
 COMBO_KEYS = ("windrop_combo_t2", "windrop_combo_t5")
+FORWARD_TITLE = "## 跨彩池前瞻研究"
 POOL_WATCH_TITLE = "**組合彩池先動觀察（T-2）**"
 
 
@@ -142,6 +144,8 @@ def settings(data):
     watch = pool_support.settings(data.get("pool_support_watch"))
     if watch:
         cfg["pool_support_watch"] = watch
+    if data.get("forward_research_start") == "2026-12-20":
+        cfg["forward_research_start"] = data["forward_research_start"]
     alerts = data.get("alerts")
     if not isinstance(alerts, list) or not alerts:
         return cfg
@@ -494,6 +498,80 @@ LEGEND = [
 ]
 
 
+def forward_section(day, state, cfg):
+    enabled = (cfg or {}).get("forward_research_start")
+    if not enabled or day < enabled:
+        return []
+    records = [(n, stage, r) for n, s in sorted(state.items(), reverse=True)
+               for stage, r in sorted(s.get("forward_research", {}).items(), reverse=True)]
+    header = [FORWARD_TITLE]
+    if records:
+        n, stage, most_recent = records[0]
+        header.append(f"R{n} {stage}｜{most_recent['status']}｜共 {len(records)} 個已封存時點")
+    header += ["", "**研究用途，尚未通過正式採用驗證。** A 用 T−3 截止前實收，B 用 T−2 截止前最後合格同步盤。C 是舊名義 T−2 對照。", ""]
+    if not records:
+        return header + ["未到合格封存時點。", ""]
+
+    def received(meta):
+        if not meta or not meta["received_at"]:
+            return "缺盤"
+        lag = meta['age_s']
+        age = f"{lag:.1f}s" if lag is not None else "未知"
+        return f"{meta['received_at'][11:23]}（源 {str(meta['source_at'])[11:23] or '未知'}，盤齡 {age}）"
+
+    def move(info):
+        if not info:
+            return "缺可比盤"
+        return "→".join(f"{w['pp']:+.2f}pp {w['fall_count']}/{w['compared']}組" for w in info["windows"])
+
+    def dbl(info, hot=False):
+        if not info:
+            return "缺資料／不適用"
+        value = info["hot_weighted_pct" if hot else "median_pct"]
+        side = "未能判斷" if value is None else f"{'支持' if value > 0 else '未支持'} {value:+.1f}%"
+        span = f"・兩窗相隔 {info['observed_span_s']:.0f}s" if "observed_span_s" in info else ""
+        return f"{side}・蝕 {info['positive_count']}/{info['compared']}組{span}"
+
+    out = header
+    for index, (n, stage, record) in enumerate(records):
+        s = state[n]
+        core = ("t2_prediction", "windrop_t2", "windrop_dbl_t2", "windrop_combo_t2") if n > 1 else ("t2_prediction", "windrop_t2")
+        old = [s[key] for key in core if s.get(key + "_published") and _ok(s.get(key))]
+        flags = {str(h) for pred in old for h in (_flagged(pred) if "flagged" in pred else pred.get("top", []))}
+        horses = [r for r in record["rows"] if r["types"]]
+        negative = sum(r["status"] == "negative" for r in record["rows"])
+        unavailable = sum(r["status"] == "unavailable" for r in record["rows"])
+        tag = "PASS" if record["status"] == "PASS" else f"{len(horses)} 匹研究型態"
+        out += [f"<details{' open' if index < 2 else ''}><summary>R{n} {stage} · {tag}</summary>", "",
+                f"截止 {record['cutoff'][11:19]}，封存計算 {record['frozen_at'][11:23]} HKT。{negative} 匹未觸發，{unavailable} 匹因資料缺漏未能判斷。", ""]
+        if record["issues"]:
+            out += ["資料品質　" + "；".join(f"{k} {v}" for k, v in record["issues"].items()), ""]
+        for point, info in record['timing'].items():
+            pools = "｜".join(f"{key} {received(info['pools'][key])}" for key in ('WIN', 'QIN', 'QPL'))
+            gap = info['source_skew_s']
+            timing = "未知" if gap is None else f"{gap:.1f}s／實收差 {info['receipt_skew_s']:.1f}s"
+            out.append(f"- {point}　{pools}｜源時差 {timing}")
+        for side, label in (("incoming", "前關至本關"), ("outgoing", "本關至下關")):
+            times = record["double_timing"][side]
+            out.append(f"- 孖寶{label}　DBL {received(times['DBL'])}｜搭檔WIN {received(times['WIN'])}")
+        if old:
+            marks = sorted({str(pred.get("made_at") or "")[11:23] for pred in old} - {""})
+            if marks:
+                out.append(f"- 舊 T2 已存對照，生成 {'／'.join(marks)} HKT")
+        if horses:
+            out += ["", "| 馬匹 | WIN | 孖寶前腳／後腳 | 連贏 | 位置Q | 型態 | 現有 T2 後出的對照 |",
+                    "|---|---:|---|---|---|---|---|"]
+            for r in horses:
+                h = r['horse']
+                old_flag = "有標" if h in flags else "未標" if len(old) == len(core) else "待出／旗標未齊"
+                labels = '；'.join(cross_pool_forward.LABELS[x] for x in r['types'])
+                out.append(f"| {_cell(h + ' ' + r['name'])} | {r['win_odds']:g} | {dbl(r['dbl_leg1'])} ／ {dbl(r['dbl_leg2'], hot=True)} | "
+                           f"{move(r['qin'])} | {move(r['qpl'])} | {labels} | {old_flag} |")
+        link = f"{cross_pool_forward.VERSION}/race-{n:02}-{stage}.json"
+        out += ["", f"[全部出馬及原始記錄]({link})", "", "</details>", ""]
+    return out
+
+
 def build_summary(day, venue, state, config=None):
     cfg = settings(config)
     sections = []
@@ -506,7 +584,8 @@ def build_summary(day, venue, state, config=None):
             cards.append((n, card))
         if detail:
             sections.append(detail)
-    if not sections and not cards:
+    research = forward_section(day, state, cfg)
+    if not sections and not cards and not any(s.get("forward_research") for s in state.values()):
         return ""
     lines = [f"# windrop 預測摘要　{day}　{venue}", ""]
     if cards:
@@ -517,6 +596,7 @@ def build_summary(day, venue, state, config=None):
                       "雙訊號只喺 T-2 同時有孖寶標出及連贏強蝕先成立。觀察名單未計馬匹往績，唔代表勝率或入位率。", ""]
         for n, card in cards[1:]:
             lines += [f"<details><summary>R{n} 賽前快照</summary>", ""] + card + ["", "</details>", ""]
+    lines += research
     lines += ["## 今日標出總表", ""] + _overview(state) + ["", "## 圖例", ""] + LEGEND + ["", "## 逐場", ""]
     for section in sections:
         lines += [section, ""]
