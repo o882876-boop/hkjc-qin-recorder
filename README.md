@@ -235,3 +235,12 @@ a weak helper on top of qin fly (fly + every step up 35% of 31; no fly + every s
 (at most every 45 s): one table per race with the `t3` and `t2` ranks (★ = top 3), horse names, WIN price and the drop before the point,
 and after the race the drop from the point to the close, the three horses that really kept shortening, hits against chance, and a running total
 for the day. Open it on GitHub (phone or desktop). A bug in it only skips the page (`momentum summary skipped` in the log), never a record.
+
+## Odds board (T-10, T-5, T-2)
+
+`odds_board.py` draws one colour table per race and point, written to the private `odds-data` branch as
+`boards/<date>_<venue>/race-NN-{t10,t5,t2}.svg`; `boards/latest.svg` is always the newest one.
+Rows follow the predicted chance of the WIN price shortening 10%+ (windrop_dbl `first` at T-10, the combined Double +
+Quinella model at T-5/T-2, the Quinella model for race 1). Columns: WIN and its change from T-10, Double-implied price,
+edge and share (leg-1 frozen Double), Quinella-implied price and share. A yellow cell marks a share that rose by at
+least 0.3 points and 3%. Display only; uploads run on their own thread and never delay odds polling.

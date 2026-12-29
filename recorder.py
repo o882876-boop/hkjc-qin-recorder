@@ -29,6 +29,7 @@ import windrop  # noqa: E402  (pure functions, no I/O)
 import windrop_summary  # noqa: E402
 import momentum_summary  # noqa: E402
 import cross_pool_forward  # noqa: E402
+import odds_board  # noqa: E402
 from pool_support import POINTS as PAIR_SUPPORT_POINTS  # noqa: E402
 
 HK = ZoneInfo("Asia/Hong_Kong")
@@ -499,6 +500,9 @@ class Recorder:
         self.state = state or {}
         self.research_jobs = {}
         self.research_executor = None
+        self.board_jobs = {}                # colour tables being uploaded, {(race, point): (future, horse count)}
+        self.board_executor = None
+        self.board_latest = None            # (post time, point order) of the table now in boards/latest.svg
         self.dbl_archived = set()           # leg-1 races whose Double record is already stored
         self.pool_inv = {}                  # latest pool totals from the meeting list, {race: {type: {...}}}
 
@@ -1391,6 +1395,66 @@ def publish_windrops_dbl(recorder, archive, day, venue, meeting_id):
             log(f"R{n} {point} windrop_dbl could not be written ({type(error).__name__}); will retry")
 
 
+def store_board(archive, path, svg, latest, message):
+    """Upload one colour table (and `boards/latest.svg` when it is the newest). True when the race file is stored."""
+    stored = archive.put_text(path, svg, message)
+    if stored and latest:
+        archive.put_text("boards/latest.svg", svg, message)
+    return stored
+
+
+def publish_boards(recorder, archive, day, venue, meeting):
+    """Queue the T-10, T-5 and T-2 colour table of each race once its boards and ranking model are in. Never raises.
+
+    Uploads run on their own thread so the odds polling around a capture point is never delayed."""
+    try:
+        for key, task in list(recorder.board_jobs.items()):
+            if not task.done():
+                continue
+            del recorder.board_jobs[key]
+            n, point = key
+            if task.exception() is None and task.result():
+                recorder.state[n][f"board_{point}_published"] = True
+                log(f"R{n} {point} board written")
+        races = {int(r["no"]): r for r in meeting["races"]}
+        for n, s in sorted(recorder.state.items()):
+            for order, point in enumerate(odds_board.POINTS):
+                observed = stamp(((s.get("points") or {}).get(point) or {}).get("observed_at"))
+                if s.get(f"board_{point}_published") or (n, point) in recorder.board_jobs or not observed \
+                        or n not in races:
+                    continue
+                prev = recorder.state.get(n - 1)
+                waiting = f"windrop_{point}" not in s or (
+                    point != "t10" and prev is not None and f"windrop_combo_{point}" not in s)
+                if waiting and now() - observed < PREDICT_WIN_WAIT:
+                    continue
+                names = {str(int(r["no"])): r.get("name_ch") or "" for r in races[n].get("runners") or []
+                         if str(r.get("no") or "").isdigit()}
+                post = s.get("post")
+                svg = odds_board.render(n, point, s, prev, names,
+                                        f"　{post:%H:%M} 開跑　盤 {observed:%H:%M:%S}" if post else "")
+                if svg is None:
+                    continue
+                rank = (post.timestamp() if post else 0, order)
+                latest = recorder.board_latest is None or rank >= recorder.board_latest
+                if latest:
+                    recorder.board_latest = rank
+                if recorder.board_executor is None:
+                    recorder.board_executor = ThreadPoolExecutor(max_workers=1)
+                recorder.board_jobs[n, point] = recorder.board_executor.submit(
+                    store_board, archive, f"boards/{day}_{venue}/race-{n:02}-{point}.svg", svg, latest,
+                    f"Odds board R{n} at {point}")
+    except Exception as error:  # noqa: BLE001 - a display table must never stop the recorder
+        log(f"Odds board skipped ({type(error).__name__})")
+
+
+def flush_boards(recorder):
+    """Wait for queued tables before the run ends."""
+    if recorder.board_executor is not None:
+        recorder.board_executor.shutdown(wait=True)
+        recorder.board_executor = None
+
+
 SUMMARY_MIN_GAP = timedelta(seconds=45)
 
 
@@ -1782,6 +1846,7 @@ def main():
         publish_predictions(recorder, archive, day, venue, meeting_id)
         publish_windrops(recorder, archive, day, venue, meeting_id)
         publish_windrops_dbl(recorder, archive, day, venue, meeting_id)
+        publish_boards(recorder, archive, day, venue, meeting)
         publish_summary(recorder, archive, day, venue)
         publish_momentum(recorder, archive, day, venue)
         if recorder.dbl_wanted(captured):
@@ -1816,6 +1881,7 @@ def main():
             settle_doubles(recorder, archive, day, venue, meeting_id)
             publish_summary(recorder, archive, day, venue, force=True)
             publish_momentum(recorder, archive, day, venue, force=True)
+            flush_boards(recorder)
             log("All races archived.")
             return
         elapsed = now() - started
@@ -1836,6 +1902,7 @@ def main():
             publish_momentum(recorder, archive, day, venue, force=True)
             raise SystemExit("Meeting window ended before every race completed.")
         pause(recorder, time.monotonic() - tick)
+    flush_boards(recorder)
     state = {"saved_at": now().isoformat(), "meeting_id": meeting_id, "state": recorder.dump()}
     for _ in range(5):
         if archive.put(f"qin-handoff/{day}_{venue}/state-{archive.run}.json", state, "Recorder hand-over state"):
