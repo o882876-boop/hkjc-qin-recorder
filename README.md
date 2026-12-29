@@ -239,8 +239,12 @@ for the day. Open it on GitHub (phone or desktop). A bug in it only skips the pa
 ## Odds board (T-10, T-5, T-2)
 
 `odds_board.py` draws one colour table per race and point, written to the private `odds-data` branch as
-`boards/<date>_<venue>/race-NN-{t10,t5,t2}.svg`; `boards/latest.svg` is always the newest one.
-Rows follow the predicted chance of the WIN price shortening 10%+ (windrop_dbl `first` at T-10, the combined Double +
-Quinella model at T-5/T-2, the Quinella model for race 1). Columns: WIN and its change from T-10, Double-implied price,
-edge and share (leg-1 frozen Double), Quinella-implied price and share. A yellow cell marks a share that rose by at
-least 0.3 points and 3%. Display only; uploads run on their own thread and never delay odds polling.
+`boards/<date>_<venue>/race-NN-{t10,t5,t2}.svg` (`-m.svg` = narrow phone version); `boards/latest.svg` and
+`boards/latest-mobile.svg` are always the newest. `scorecard.md` in the meeting folder counts how the top three of each
+table did (shortened 10%+, placed); the previous meeting's is rewritten at the next start, when its last results are in.
+Rows follow the Double model's predicted chance of the WIN price shortening 10%+ (the Quinella model for race 1). A
+yellow cell marks a Quinella share that rose by at least 0.3 points and 3%. Display only; uploads run on their own thread.
+
+The choices come from `research/board/evaluate.py` (13 race days after the fit, races 2+, top three shortened 10%+):
+Double model 69% at T-10 and 66% at T-5/T-2, combined 64/62%, Quinella 49-50%, live Double edge 36-42%, favourites 31%.
+A rising Quinella share: 46-47% against 27% for all runners; a rising Double share: 30%.

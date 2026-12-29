@@ -56,6 +56,31 @@ class Table(unittest.TestCase):
         self.assertIn("A&lt;&amp;&gt;", svg)
 
 
+class ScoreAndPhone(unittest.TestCase):
+    def test_double_model_orders_t2_and_only_quinella_rise_is_yellow(self):
+        state = race()
+        state["windrop_dbl_t2"] = {"horses": [{"horse": h, "shorten_prob_10pct": p} for h, p in (("1", 0.9), ("2", 0.5), ("3", 0.1))]}
+        prev = previous()                          # Double money on horse 1 rises from T-10 to the frozen board
+        prev["dbl"]["points"]["t10"] = board({f"{a}-{b}": (20.0 if b == 1 else 10.0) for a in (1, 2) for b in (1, 2, 3)})
+        data = odds_board.table(2, "t2", state, prev)
+        self.assertTrue(any(odds_board.rose(r["dbl_share"], r["dbl_was"]) for r in data["rows"]))
+        self.assertEqual((data["model"], [r["horse"] for r in data["rows"]]), ("淨孖寶", ["1", "2", "3"]))
+        self.assertEqual(odds_board.render(2, "t2", state, prev, {}).count(f'fill="{odds_board.RISE}"'), 2)   # Quinella: horses 2, 3
+
+    def test_narrow_version_drops_columns(self):
+        svg = odds_board.render(2, "t2", race(), previous(), {}, compact=True)
+        parseString(svg)
+        self.assertNotIn("獨贏佔%", svg)
+        self.assertIn("連贏佔%", svg)
+
+    def test_scorecard_counts_shortened_and_placed(self):
+        state = race()
+        state["win_points"]["after_start"] = board({"1": 2.0, "2": 4.0, "3": 4.0})
+        text = odds_board.scorecard("x", {1: state}, {1: {"3": 1, "2": 2, "1": 9}})
+        self.assertIn("| 1 | T-2 | 3、2、1 | 1/3 | 2/3 |", text)
+        self.assertIn("未有賽果", odds_board.scorecard("x", {1: state}, {}))
+
+
 class Publishing(unittest.TestCase):
     MEETING = {"races": [{"no": 1, "runners": [{"no": "1", "name_ch": "甲"}]}]}
 
@@ -79,8 +104,8 @@ class Publishing(unittest.TestCase):
 
     def test_each_point_written_once_with_latest(self):
         recorder, archive = self.run_once(True)
-        self.assertEqual(archive.files, ["boards/2026-12-29_HV/race-01-t10.svg", "boards/latest.svg",
-                                         "boards/2026-12-29_HV/race-01-t2.svg", "boards/latest.svg"])
+        self.assertEqual(archive.files, [f"boards/{name}" for point in ("t10", "t2") for name in (
+            f"2026-12-29_HV/race-01-{point}.svg", f"2026-12-29_HV/race-01-{point}-m.svg", "latest.svg", "latest-mobile.svg")])
         self.assertTrue(recorder.state[1]["board_t2_published"])
 
     def test_failed_upload_is_retried_and_never_raises(self):

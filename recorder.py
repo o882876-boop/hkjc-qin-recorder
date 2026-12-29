@@ -1395,12 +1395,63 @@ def publish_windrops_dbl(recorder, archive, day, venue, meeting_id):
             log(f"R{n} {point} windrop_dbl could not be written ({type(error).__name__}); will retry")
 
 
-def store_board(archive, path, svg, latest, message):
-    """Upload one colour table (and `boards/latest.svg` when it is the newest). True when the race file is stored."""
+def store_board(archive, path, svg, narrow, latest, message):
+    """Upload one colour table, its phone version and, when newest, `boards/latest*.svg`. True when the race file is stored."""
     stored = archive.put_text(path, svg, message)
-    if stored and latest:
-        archive.put_text("boards/latest.svg", svg, message)
+    if stored:
+        archive.put_text(path.replace(".svg", "-m.svg"), narrow, message)
+        if latest:
+            archive.put_text("boards/latest.svg", svg, message)
+            archive.put_text("boards/latest-mobile.svg", narrow, message)
     return stored
+
+
+def placings(archive, day, venue, races):
+    """{race: {horse: finishing position}} from the post-race archive; races without a stored result are left out."""
+    out = {}
+    for n in races:
+        try:
+            record = archive.read(f"post-race/{day}_{venue}/race-{n:02}.json")
+            runners = next(v for v in record.values() if isinstance(v, list) and v and "final_position" in v[0])
+            out[n] = {str(x["horse_no"]): int(x["final_position"]) for x in runners
+                      if str(x.get("final_position") or "").isdigit()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+            continue
+    return out
+
+
+def write_scorecard(archive, day, venue, states):
+    """`boards/<meeting>/scorecard.md`: how the tables' top three did. Never raises."""
+    try:
+        text = odds_board.scorecard(f"{day} {venue}", states, placings(archive, day, venue, states))
+        if text:
+            archive.put_text(f"boards/{day}_{venue}/scorecard.md", text, f"Odds board scorecard {day} {venue}")
+    except Exception as error:  # noqa: BLE001 - a report must never stop the recorder
+        log(f"Scorecard skipped ({type(error).__name__})")
+
+
+def refresh_scorecard(archive, day):
+    """Rewrite the previous meeting's scorecard from its stored records: its last results arrive after the run ended."""
+    try:
+        earlier = [name for name in archive.listing("boards") if re.fullmatch(r"\d{4}-\d{2}-\d{2}_(ST|HV)", name) and name < day]
+        if not earlier:
+            return
+        folder = max(earlier)
+        last_day, venue = folder.split("_")
+
+        def stored(kind):
+            out = {}
+            for name in sorted(archive.listing(f"{kind}/{folder}")):
+                match = re.fullmatch(r"race-(\d{2})-.+\.json", name)
+                if match:
+                    out[int(match.group(1))] = archive.read(f"{kind}/{folder}/{name}")
+            return out
+
+        doubles = stored("dbl-history")
+        states = {n: odds_board.state_from_record(rec, doubles.get(n)) for n, rec in stored("qin-history").items()}
+        write_scorecard(archive, last_day, venue, states)
+    except Exception as error:  # noqa: BLE001
+        log(f"Previous scorecard skipped ({type(error).__name__})")
 
 
 def publish_boards(recorder, archive, day, venue, meeting):
@@ -1425,14 +1476,15 @@ def publish_boards(recorder, archive, day, venue, meeting):
                     continue
                 prev = recorder.state.get(n - 1)
                 waiting = f"windrop_{point}" not in s or (
-                    point != "t10" and prev is not None and f"windrop_combo_{point}" not in s)
+                    point != "t10" and prev is not None and f"windrop_dbl_{point}" not in s)
                 if waiting and now() - observed < PREDICT_WIN_WAIT:
                     continue
                 names = {str(int(r["no"])): r.get("name_ch") or "" for r in races[n].get("runners") or []
                          if str(r.get("no") or "").isdigit()}
                 post = s.get("post")
-                svg = odds_board.render(n, point, s, prev, names,
-                                        f"　{post:%H:%M} 開跑　盤 {observed:%H:%M:%S}" if post else "")
+                title = f"　{post:%H:%M} 開跑　盤 {observed:%H:%M:%S}" if post else ""
+                svg = odds_board.render(n, point, s, prev, names, title)
+                narrow = odds_board.render(n, point, s, prev, names, f"　盤 {observed:%H:%M}", compact=True)
                 if svg is None:
                     continue
                 rank = (post.timestamp() if post else 0, order)
@@ -1442,7 +1494,7 @@ def publish_boards(recorder, archive, day, venue, meeting):
                 if recorder.board_executor is None:
                     recorder.board_executor = ThreadPoolExecutor(max_workers=1)
                 recorder.board_jobs[n, point] = recorder.board_executor.submit(
-                    store_board, archive, f"boards/{day}_{venue}/race-{n:02}-{point}.svg", svg, latest,
+                    store_board, archive, f"boards/{day}_{venue}/race-{n:02}-{point}.svg", svg, narrow, latest,
                     f"Odds board R{n} at {point}")
     except Exception as error:  # noqa: BLE001 - a display table must never stop the recorder
         log(f"Odds board skipped ({type(error).__name__})")
@@ -1813,6 +1865,8 @@ def main():
         recorder.state.setdefault(n, {"points": {}, "missing": {}, "superseded": [], "suspensions": [],
                                       "first_seen": started})["published"] = "earlier run"
     healthy, failures, last_post = False, 0, None
+    if not handoff:
+        refresh_scorecard(archive, day)
     while True:
         tick = time.monotonic()
         try:
@@ -1882,6 +1936,7 @@ def main():
             publish_summary(recorder, archive, day, venue, force=True)
             publish_momentum(recorder, archive, day, venue, force=True)
             flush_boards(recorder)
+            write_scorecard(archive, day, venue, recorder.state)
             log("All races archived.")
             return
         elapsed = now() - started
@@ -1900,6 +1955,8 @@ def main():
             settle_doubles(recorder, archive, day, venue, meeting_id)
             publish_summary(recorder, archive, day, venue, force=True)
             publish_momentum(recorder, archive, day, venue, force=True)
+            flush_boards(recorder)
+            write_scorecard(archive, day, venue, recorder.state)
             raise SystemExit("Meeting window ended before every race completed.")
         pause(recorder, time.monotonic() - tick)
     flush_boards(recorder)
